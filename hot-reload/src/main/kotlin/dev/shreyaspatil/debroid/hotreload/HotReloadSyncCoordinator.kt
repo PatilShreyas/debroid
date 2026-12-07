@@ -20,6 +20,7 @@ object HotReloadSyncCoordinator {
     private const val MAX_TCP_PORT = 65_535
     private const val SERVER_BACKLOG = 8
     private const val SYNC_COMMAND = "SYNC"
+    private const val STOP_COMMAND = "STOP"
 
     internal fun defaultRegistryDir(): File {
         val userHome = System.getProperty("user.home").orEmpty()
@@ -83,7 +84,8 @@ object HotReloadSyncCoordinator {
     internal class Server private constructor(
         private val serverSocket: ServerSocket,
         private val portFile: File,
-        private val onSyncRequest: () -> List<String>
+        private val onSyncRequest: () -> List<String>,
+        private val onStopRequest: () -> Unit
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
 
@@ -119,6 +121,8 @@ object HotReloadSyncCoordinator {
                             writer.write("\n")
                         }
                         writer.flush()
+                    } else if (cmd == STOP_COMMAND) {
+                        onStopRequest()
                     }
                 }
             }
@@ -126,22 +130,48 @@ object HotReloadSyncCoordinator {
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            runCatching { portFile.delete() }
+            val myPort = serverSocket.localPort.toString()
+            runCatching {
+                if (portFile.isFile && portFile.readText().trim() == myPort) {
+                    portFile.delete()
+                }
+            }
             runCatching { serverSocket.close() }
         }
 
         companion object {
+            private fun stopExistingWatcherIfRunning(portFile: File) {
+                if (!portFile.isFile) return
+                val oldPort = runCatching { portFile.readText().trim().toInt() }.getOrNull()
+                if (oldPort != null && oldPort in 1..MAX_TCP_PORT) {
+                    runCatching {
+                        Socket().use { socket ->
+                            socket.connect(
+                                InetSocketAddress(InetAddress.getLoopbackAddress(), oldPort),
+                                CONNECT_TIMEOUT_MS
+                            )
+                            val writer = OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8)
+                            writer.write("$STOP_COMMAND\n")
+                            writer.flush()
+                        }
+                    }
+                }
+                runCatching { portFile.delete() }
+            }
+
             fun startOrNull(
                 appId: String,
                 projectDir: File,
                 registryDir: File = defaultRegistryDir(),
+                onStopRequest: () -> Unit = {},
                 onSyncRequest: () -> List<String>
             ): Server? = runCatching {
                 registryDir.mkdirs()
-                val serverSocket = ServerSocket(0, SERVER_BACKLOG, InetAddress.getLoopbackAddress())
                 val portFile = portFileFor(appId, projectDir, registryDir)
+                stopExistingWatcherIfRunning(portFile)
+                val serverSocket = ServerSocket(0, SERVER_BACKLOG, InetAddress.getLoopbackAddress())
                 portFile.writeText(serverSocket.localPort.toString())
-                Server(serverSocket, portFile, onSyncRequest).also { it.start() }
+                Server(serverSocket, portFile, onSyncRequest, onStopRequest).also { it.start() }
             }.getOrNull()
         }
     }

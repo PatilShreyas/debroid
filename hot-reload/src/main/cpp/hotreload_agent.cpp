@@ -595,6 +595,15 @@ int clear_stale_lambda_slots(
         : nullptr;
     if (env->ExceptionCheck()) env->ExceptionClear();
 
+    jintArray groups_arr = (groups_fid && groups_size > 0)
+        ? static_cast<jintArray>(env->GetObjectField(slot_table, groups_fid))
+        : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        groups_arr = nullptr;
+    }
+    jint* g_ptr = groups_arr ? env->GetIntArrayElements(groups_arr, nullptr) : nullptr;
+
     std::vector<jint> matched_scope_groups;
     std::vector<jint> reset_remember_scope_groups;
     std::vector<jint> all_app_scope_groups;
@@ -626,6 +635,20 @@ int clear_stale_lambda_slots(
                     ? resolve_anchor_group_index(env, anc, slot_table, st_anchor_index_mid, to_index_mid, groups_size)
                     : -1;
                 if (anc) env->DeleteLocalRef(anc);
+                // On cold initial composition, Compose leaves RecomposeScopeImpl.anchor == null
+                // whenever no State was read directly in that restart group's body (e.g. only read
+                // inside child LazyColumn/Scaffold lambdas). Fall back to finding the owning group
+                // from SlotTable.groups' dataAnchor ranges [slot_start, slot_end).
+                if (g_idx < 0 && g_ptr && groups_size > 0) {
+                    for (jint g = groups_size - 1; g >= 0; g--) {
+                        jint g_slot_start = g_ptr[g * 5 + 4];
+                        jint g_slot_end = (g + 1 < groups_size) ? g_ptr[(g + 1) * 5 + 4] : slots_size;
+                        if (k >= g_slot_start && k < g_slot_end) {
+                            g_idx = g;
+                            break;
+                        }
+                    }
+                }
                 if (g_idx >= 0) {
                     all_restart_scope_groups.push_back(g_idx);
                     scope_slot_indices.push_back({g_idx, k});
@@ -697,14 +720,6 @@ int clear_stale_lambda_slots(
         }
     }
 
-    jintArray groups_arr = (groups_fid && groups_size > 0)
-        ? static_cast<jintArray>(env->GetObjectField(slot_table, groups_fid))
-        : nullptr;
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        groups_arr = nullptr;
-    }
-    jint* g_ptr = groups_arr ? env->GetIntArrayElements(groups_arr, nullptr) : nullptr;
     if (g_ptr && (!reset_scope_keys.empty() || !changed_scope_keys.empty())) {
         for (jint scope_g : all_restart_scope_groups) {
             if (scope_g >= 0 && scope_g < groups_size) {

@@ -238,6 +238,7 @@ class HotReloadSession(
                 appId = config.appId,
                 projectDir = config.projectDir,
                 registryDir = syncRegistryDir,
+                onStopRequest = ::stop,
                 onSyncRequest = ::awaitNextWatcherSync
             )
         } else {
