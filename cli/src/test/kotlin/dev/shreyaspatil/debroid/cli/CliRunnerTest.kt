@@ -484,7 +484,9 @@ class CliRunnerTest {
                     "-v", "stagingDebug",
                     "--interval-ms", "500",
                     "--once",
-                    "--no-fallback"
+                    "--no-fallback",
+                    "--refresh",
+                    "--verbose"
                 )
             )
         } finally {
@@ -497,6 +499,8 @@ class CliRunnerTest {
         assertEquals(500L, capturedConfig?.intervalMs)
         assertEquals(true, capturedConfig?.once)
         assertEquals(false, capturedConfig?.allowFallback)
+        assertEquals(true, capturedConfig?.refresh)
+        assertEquals(true, capturedConfig?.verbose)
 
         val lines = outContent.toString().lines().filter { it.isNotBlank() }
         assertEquals(2, lines.size)

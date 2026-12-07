@@ -28,6 +28,15 @@ internal object ClassBytecodeAnalyzer {
         val reinitClinit: Boolean,
         val constantFieldUpdates: List<StaticFieldUpdate>
     )
+
+    data class OutboundBytecodeImpact(
+        val changedMembers: Set<Pair<String, String>> = emptySet(),
+        val changedInlineFunctions: Set<Pair<String, String>> = emptySet(),
+        val changedConstNames: Set<String> = emptySet()
+    ) {
+        fun isEmpty(): Boolean =
+            changedMembers.isEmpty() && changedInlineFunctions.isEmpty() && changedConstNames.isEmpty()
+    }
     private const val CLASS_MAGIC = 0xCAFEBABE.toInt()
     private const val MIN_CLASS_BYTES = 24
     private const val U16_MASK = 0xFFFF
@@ -237,6 +246,86 @@ internal object ClassBytecodeAnalyzer {
         return simpleCandidate.startsWith("Hilt_")
     }
 
+    fun extractOutboundImpact(previousBytes: ByteArray?, currentBytes: ByteArray): OutboundBytecodeImpact {
+        if (previousBytes == null) return OutboundBytecodeImpact()
+        val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return OutboundBytecodeImpact()
+        if (isInternalSyntheticClass(curr)) return OutboundBytecodeImpact()
+        val prev = runCatching { parseDetailedClass(previousBytes) }.getOrNull() ?: return OutboundBytecodeImpact()
+        val owner = curr.thisInternalName.ifEmpty { prev.thisInternalName }
+        if (owner.isEmpty()) return OutboundBytecodeImpact()
+
+        val changedMembers = LinkedHashSet<Pair<String, String>>()
+        val changedInlines = LinkedHashSet<Pair<String, String>>()
+        val changedConsts = LinkedHashSet<String>()
+
+        val prevFieldsByName = prev.fields
+            .filter { (it.accessFlags and ACC_PRIVATE) == 0 && (it.accessFlags and ACC_SYNTHETIC) == 0 }
+            .associateBy { it.name }
+        val currFieldsByName = curr.fields
+            .filter { (it.accessFlags and ACC_PRIVATE) == 0 && (it.accessFlags and ACC_SYNTHETIC) == 0 }
+            .associateBy { it.name }
+
+        for ((name, prevField) in prevFieldsByName) {
+            val currField = currFieldsByName[name]
+            if (currField == null ||
+                currField.descriptor != prevField.descriptor ||
+                currField.accessFlags != prevField.accessFlags
+            ) {
+                changedMembers.add(owner to name)
+            }
+            if (prevField.constantValue != null && prevField.constantValue != currField?.constantValue) {
+                changedConsts.add(name)
+            }
+        }
+
+        // Also check private const fields if class has inline methods
+        if (curr.methods.any { it.hasInlineMarker } || prev.methods.any { it.hasInlineMarker }) {
+            val prevAllConsts = prev.fields.filter { it.constantValue != null }.associateBy { it.name }
+            val currAllConsts = curr.fields.filter { it.constantValue != null }.associateBy { it.name }
+            for ((name, pf) in prevAllConsts) {
+                if (pf.constantValue != currAllConsts[name]?.constantValue) {
+                    changedConsts.add(name)
+                    curr.methods.filter { it.hasInlineMarker }.forEach { changedInlines.add(owner to it.name) }
+                }
+            }
+        }
+
+        val prevMethods = prev.methods.filter { isCrossModuleVisibleMethod(it) }
+        val currMethods = curr.methods.filter { isCrossModuleVisibleMethod(it) }
+        val currByKey = currMethods.associateBy { it.name to it.descriptor }
+
+        for (pm in prevMethods) {
+            val key = pm.name to pm.descriptor
+            val cm = currByKey[key]
+            if (cm == null || cm.accessFlags != pm.accessFlags) {
+                val baseName = pm.name.removeSuffix("\$default")
+                changedMembers.add(owner to pm.name)
+                changedMembers.add(owner to baseName)
+                if (pm.hasInlineMarker) {
+                    changedInlines.add(owner to baseName)
+                }
+            } else if (cm.hasInlineMarker || pm.hasInlineMarker) {
+                val prevSig = normalizeMethodInstructions(prev, pm)
+                val currSig = normalizeMethodInstructions(curr, cm)
+                if (prevSig != currSig) {
+                    changedInlines.add(owner to cm.name.removeSuffix("\$default"))
+                }
+            } else if (cm.name.endsWith("\$default")) {
+                val prevSig = normalizeMethodInstructions(prev, pm)
+                val currSig = normalizeMethodInstructions(curr, cm)
+                if (prevSig != currSig) {
+                    changedMembers.add(owner to cm.name)
+                }
+            }
+        }
+
+        return OutboundBytecodeImpact(
+            changedMembers = changedMembers,
+            changedInlineFunctions = changedInlines,
+            changedConstNames = changedConsts
+        )
+    }
+
     fun hasCrossModuleVisibleChange(previousBytes: ByteArray?, currentBytes: ByteArray): Boolean {
         val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return true
         if (isInternalSyntheticClass(curr)) return false
@@ -375,9 +464,17 @@ internal object ClassBytecodeAnalyzer {
         val prev = runCatching { parseDetailedClass(previousBytes) }.getOrNull() ?: return false
         val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return false
         val hierarchyFlagsMask = ACC_INTERFACE or ACC_ABSTRACT or ACC_ENUM or ACC_ANNOTATION
-        return prev.superInternalName != curr.superInternalName ||
+        if (prev.superInternalName != curr.superInternalName ||
             prev.interfaces != curr.interfaces ||
             (prev.accessFlags and hierarchyFlagsMask) != (curr.accessFlags and hierarchyFlagsMask)
+        ) {
+            return true
+        }
+        val prevFieldTypes = prev.fields.associate { it.name to it.descriptor }
+        return curr.fields.any { f ->
+            val oldDesc = prevFieldTypes[f.name]
+            oldDesc != null && oldDesc != f.descriptor
+        }
     }
 
     fun detectUnsupportedRedefinitionReason(

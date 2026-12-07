@@ -1,14 +1,18 @@
 # Live Code & Compose Hot Reload (`debroid hot-reload`)
 
-Operational playbook for AI agents using `debroid hot-reload` to build, iterate on, and verify Kotlin/Java logic and Jetpack Compose UI on a running Android app in **300ms–800ms** instead of 15s–60s Gradle APK rebuilds.
+Operational playbook for AI agents using `debroid hot-reload` to build, iterate on, and verify Kotlin/Java logic and Jetpack Compose UI on a running Android app in **~300ms–800ms** on small apps and **~1s–3s** on large multi-module / composite builds (instead of 30s–100s Gradle APK rebuilds).
 
 ---
 
 ## 1. Core Mental Model (Read First)
 
-1. **Standalone JVMTI Watcher (Not JSON, No Daemon):** `debroid hot-reload` runs directly against Gradle + ADB + an on-device JVMTI native agent. You do **not** need `debroid daemon`, and output is **single-line plain-text `[STATUS]` events** (never pipe into `jq`).
-2. **Keep One Watcher Alive for the Whole Task:** Starting the watcher warms an in-process Gradle connection, an in-process `D8` compiler, and your pre-edit `.class`/`.dex` baseline. Never start and stop the watcher per edit.
-3. **Leave Fallback Enabled (Default):** By default, edits that can hot-swap in RAM apply in ~300ms–800ms while preserving app state, and edits that cannot hot-swap (XML resources, `AndroidManifest.xml`, adding interfaces/superclasses to named classes) are caught immediately and fall back to a Gradle `install<Variant>` + app restart (`[FALLBACK_REINSTALL]`). Only pass `--no-fallback` if the user explicitly forbids app restarts.
+1. **Standalone JVMTI Watcher (Not JSON, No Daemon):** `debroid hot-reload` runs directly against an in-process warm Kotlin compiler + `D8` + ADB + an on-device JVMTI native agent (invoking Gradle at most once per module to record compiler arguments, cached across sessions in `~/.debroid/hotreload/compile-args/`). You do **not** need `debroid daemon`, and output is **single-line plain-text `[STATUS]` events** (never pipe into `jq`).
+2. **Keep One Watcher Alive for the Whole Task:** Starting the watcher scopes watching to modules reachable by `<app_id>`, warms the build's own Kotlin compiler and `D8` in-process, and snapshots your pre-edit `.class`/`.dex` baseline. Never start and stop the watcher per edit.
+   - **Expected Warm Latency by Project Size:**
+     - Small projects (1–5 modules): **~300ms–800ms** per reload
+     - Medium multi-module projects (10–50 modules): **~700ms–1.5s** per reload
+     - Large multi-module / composite `includeBuild` projects (50–300+ modules): **~1s–3s** per warm reload *(note: the first edit in an uncached module records that module's compiler arguments via Gradle once, then caches them for subsequent edits and sessions)*.
+3. **Leave Fallback Enabled (Default):** By default, edits that can hot-swap in RAM apply in place while preserving app state, and edits that cannot hot-swap (XML resources, `AndroidManifest.xml`, adding interfaces/superclasses to named classes) are caught immediately and fall back to a Gradle `install<Variant>` + app restart (`[FALLBACK_REINSTALL]`). Only pass `--no-fallback` if the user explicitly forbids app restarts.
 4. **RAM Patches vs. Installed APK:** Hot-reloaded bytecode lives in the running process's memory. While the watcher is running, if the app crashes or restarts with a new PID, the watcher **automatically reapplies** all session edits onto the new PID. Once you stop the watcher at the end of a task, run `./gradlew :<app-module>:install<Variant>` once if the user wants the changes permanently baked into the installed APK for future cold launches.
 
 ---
@@ -16,7 +20,7 @@ Operational playbook for AI agents using `debroid hot-reload` to build, iterate 
 ## 2. Command Signature & Options
 
 ```bash
-debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [--interval-ms <ms>] [--once] [--no-fallback] [--java-home <path>] [--gradle-args <args>...]
+debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [--interval-ms <ms>] [--once] [--no-fallback] [--java-home <path>] [--gradle-args <args>...] [--refresh] [--verbose]
 ```
 
 | Option | Default | When to Use |
@@ -28,7 +32,9 @@ debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [
 | `--once` | `false` | **Sync barrier for non-streaming harnesses:** Connects to your active background watcher, flushes pending edits immediately, blocks until the reload pass finishes, prints the `[STATUS]` result, and exits. |
 | `--no-fallback` | `false` | Disables automatic `install<Variant>` fallback on resource/manifest/hierarchy changes (emits `[ERROR] code=FALLBACK_DISABLED` instead). **Leave OFF** during normal feature work. |
 | `--java-home <path>` | *(Auto-detected)* | Explicit JDK home directory for Gradle commands (also via `DEBROID_JAVA_HOME`). Auto-resolved from `org.gradle.java.home`, `.java-version`, `.sdkmanrc`, `.tool-versions`, and Gradle wrapper compatibility (e.g. automatically selecting JDK 17 when global `JAVA_HOME` is Java 21+ on older Gradle wrappers). |
-| `--gradle-args <args>` | *(Empty)* | Extra arguments forwarded to all Gradle invocations (discovery, incremental compile, and fallback install), e.g. `--gradle-args="-Penv=staging --offline"`. May be passed multiple times. |
+| `--gradle-args <args>` | *(Empty)* | Extra arguments forwarded to all Gradle invocations (discovery, argument recording, incremental compile, and fallback install), e.g. `--gradle-args="-Penv=staging --offline"`. May be passed multiple times. |
+| `--refresh` | `false` | Discards cached Gradle project layout and recorded Kotlin compiler arguments (`~/.debroid/hotreload/compile-args/`) before starting. Pass when dependencies or compiler plugins were changed externally between sessions. |
+| `--verbose` | `false` | Emits detailed per-phase compiler, `D8`, and Gradle diagnostic lines (`[VERBOSE] ...`) to `stderr` while keeping `stdout` strictly one line per `[STATUS]` event (session verbose logs are also written to `~/.debroid/hotreload/`). |
 
 ---
 
@@ -56,7 +62,7 @@ debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [
 
 > ⚠️ **Wait for `[WATCHING]` before saving any edits:**
 > ```text
-> [WATCHING] app=com.example.app pid=12345 modules=12 interval=300ms
+> [WATCHING] app=com.example.app pid=12345 modules=12 interval=300ms scan=85 snapshot=22 warmup=14
 > ```
 > Saving files before `[WATCHING]` appears causes those edits to be absorbed into the initial baseline instead of reloaded.
 >
@@ -67,11 +73,11 @@ Save all related `.kt` / `.java` / `.xml` edits (rapid multi-file edits are auto
 
 | Status Line | Meaning | What You Should Do Next |
 | :--- | :--- | :--- |
-| `[RELOADING] modules=[...] files=[...]` | Edit detected; incremental compile started. | Wait for the terminal result event (`[RELOADED]`, `[COMPILE_ERROR]`, `[FALLBACK_REINSTALL]`, or `[ERROR]`). |
-| `[RELOADED] mode=... classes=N new_classes=M ui=<uiMode> duration=...ms` | Bytecode swapped into the running VM! *(Also check if a `[RUNTIME_ERROR]` line immediately follows).* | Check `ui=<uiMode>`:<br>• `COMPOSE_HOT_RELOAD`: Screen updated in-place; state preserved. Verify UI.<br>• `ACTIVITY_RECREATE`: Root `Activity`, `View`, or Activity-scoped `ViewModel` updated; Activity recreated. **If your target screen was on a non-default tab without `rememberSaveable`, check `android layout` and re-tap the tab if needed.**<br>• `NONE`: Non-UI/comment-only edit (or `[COMPILE_ERROR]` revert). Trigger the action or continue editing. |
-| `[COMPILE_ERROR] module=<mod> <File.kt:line:col> <msg>` | Compilation failed. **Watcher stays alive** and keeps its last good baseline. | Fix (or revert) the compiler error at `<File.kt:line:col>` and save. Even reverting back to the prior working code will emit `[RELOADING]` $\rightarrow$ `[RELOADED]`. |
+| `[RELOADING] modules=[...] files=[...]` | Edit detected (or dependent caller files identified, e.g. `Foo.kt (uses what Edited.kt changed)`); compile started. | Wait for the terminal result event (`[RELOADED]`, `[COMPILE_ERROR]`, `[FALLBACK_REINSTALL]`, or `[ERROR]`). |
+| `[RELOADED] mode=... classes=N new_classes=M ui=<uiMode> duration=...ms compile=... dependents=... diff=... dex=... push=... apply=...` | Bytecode swapped into the running VM with per-phase millisecond breakdown! *(Also check if a `[RUNTIME_ERROR]` line immediately follows).* | Check `ui=<uiMode>`:<br>• `COMPOSE_HOT_RELOAD`: Screen updated in-place; state preserved. Verify UI.<br>• `ACTIVITY_RECREATE`: Root `Activity`, `View`, or Activity-scoped `ViewModel` updated; Activity recreated. **If your target screen was on a non-default tab without `rememberSaveable`, check `android layout` and re-tap the tab if needed.**<br>• `NONE`: Non-UI/comment-only edit (or `[COMPILE_ERROR]` revert). Trigger the action or continue editing. |
+| `[COMPILE_ERROR] module=<mod> compile=... <File.kt:line:col> <msg>` | Compilation failed. **Watcher stays alive** and keeps its last good baseline. | Fix (or revert) the compiler error at `<File.kt:line:col>` and save. Even reverting back to the prior working code will emit `[RELOADING]` $\rightarrow$ `[RELOADED]`. |
 | `[RUNTIME_ERROR] <Exception>: <msg> (<File.kt:line>)` | New code threw an exception during Compose recomposition or main-thread execution. | Fix the bug at `<File.kt:line>` and save. Compose recomposition errors recover in-place on the next reload; if the process crashed, relaunch the app and the active watcher will auto-reapply your edits. |
-| `[FALLBACK_REINSTALL] reason=<reason> files=[...] duration=...ms` | Resource/manifest or non-hot-reloadable hierarchy edit triggered full `install<Variant>` + app restart automatically. | In-memory state was reset by the app restart. Navigate back to your target screen and verify. |
+| `[FALLBACK_REINSTALL] reason=<reason> files=[...] duration=...ms gradle_install=...` | Resource/manifest or non-hot-reloadable hierarchy edit triggered full `install<Variant>` + app restart automatically. | In-memory state was reset by the app restart. Navigate back to your target screen and verify. |
 | `[WATCHING] app=... pid=<newPid> ...` *(mid-session)* | Target app restarted with a new PID; watcher automatically re-bound and is reapplying session edits. | Wait for the immediately following `[RELOADED]` line, then continue. |
 | `[ERROR] code=<code> message=<msg>` | Reload could not be applied. | Follow **Section 5 (Troubleshooting)** for the exact `code=`. |
 
@@ -91,7 +97,7 @@ Save all related `.kt` / `.java` / `.xml` edits (rapid multi-file edits are auto
 
 ## 4. Writing Hot-Reload-Friendly Code (In-Place vs. Reinstall Matrix)
 
-Use these patterns while iterating so 95%+ of your edits hot-swap in **~300ms–600ms** without losing app state:
+Use these patterns while iterating so 95%+ of your edits hot-swap in place (**~300ms–800ms** on small apps, **~1s–3s** on large multi-module builds) without losing app state:
 
 | Code Change | Behavior | Agent Best Practice |
 | :--- | :--- | :--- |

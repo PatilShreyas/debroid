@@ -71,6 +71,7 @@ class JvmtiAgentInstaller(
     ): AgentExecutionResult {
         val hostTempDir = Files.createTempDirectory("debroid_hr_stage").toFile()
         try {
+            val pushStartMs = System.currentTimeMillis()
             if (includeAgentBinary && extractBundledAgent(abi, hostTempDir) == null) {
                 return AgentExecutionResult.Error("UNSUPPORTED_ABI", "No bundled JVMTI agent for ABI $abi")
             }
@@ -83,19 +84,30 @@ class JvmtiAgentInstaller(
                 combinedDexFile = combinedDexFile,
                 includeAgentBinary = includeAgentBinary
             )
-            if (stageError != null) return stageError
+            val pushMs = System.currentTimeMillis() - pushStartMs
+            if (stageError != null) return stageError.copy(pushMs = pushMs)
 
+            val applyStartMs = System.currentTimeMillis()
             val attachSpec = "$appAgentDir/$AGENT_FILENAME=$appAgentDir/manifest.txt"
             val attachRes = adbManager.runShell("cmd", "activity", "attach-agent", appId, attachSpec)
             if (attachRes.isFailure) {
+                val applyMs = System.currentTimeMillis() - applyStartMs
                 return AgentExecutionResult.Error(
-                    "ATTACH_AGENT_FAILED",
-                    "cmd activity attach-agent failed: ${attachRes.exceptionOrNull()?.message}"
+                    code = "ATTACH_AGENT_FAILED",
+                    message = "cmd activity attach-agent failed: ${attachRes.exceptionOrNull()?.message}",
+                    pushMs = pushMs,
+                    applyMs = applyMs
                 )
             }
             installedAgentApps.add(appId)
 
-            return pollAgentResult(appId, "$appAgentDir/result.txt")
+            val rawRes = pollAgentResult(appId, "$appAgentDir/result.txt")
+            val applyMs = System.currentTimeMillis() - applyStartMs
+            return when (rawRes) {
+                is AgentExecutionResult.Success -> rawRes.copy(pushMs = pushMs, applyMs = applyMs)
+                is AgentExecutionResult.StructuralIncompatible -> rawRes.copy(pushMs = pushMs, applyMs = applyMs)
+                is AgentExecutionResult.Error -> rawRes.copy(pushMs = pushMs, applyMs = applyMs)
+            }
         } finally {
             hostTempDir.deleteRecursively()
         }
@@ -131,7 +143,11 @@ class JvmtiAgentInstaller(
                 // they are loaded via BaseDexClassLoader.addDexPath(combined_dex).
                 manifestLines.add("class=${payload.className}|")
             } else {
-                val fileName = "redefine_${redefineFileIdx++}.dex"
+                val fileName = if (hasCombinedDex) {
+                    "redefine_${redefineFileIdx++}.dex"
+                } else {
+                    "cls_${reloadToken}_${redefineFileIdx++}.dex"
+                }
                 payload.dexFile.copyTo(File(hostTempDir, fileName), overwrite = true)
                 manifestLines.add("class=${payload.className}|$appAgentDir/$fileName")
             }
@@ -149,13 +165,14 @@ class JvmtiAgentInstaller(
 
         val stageCommands = mutableListOf<String>()
         if (includeAgentBinary) {
-            stageCommands.add("mkdir -p $appAgentDir")
+            stageCommands.add("rm -rf $appAgentDir && mkdir -p $appAgentDir")
+        } else {
+            val rmTargets = buildList {
+                add("$appAgentDir/result.txt")
+                filesToPush.forEach { add("$appAgentDir/${it.name}") }
+            }.joinToString(" ")
+            stageCommands.add("rm -f $rmTargets")
         }
-        val rmTargets = buildList {
-            add("$appAgentDir/result.txt")
-            filesToPush.forEach { add("$appAgentDir/${it.name}") }
-        }.joinToString(" ")
-        stageCommands.add("rm -f $rmTargets")
 
         val cpSources = filesToPush.joinToString(" ") { "$remoteTmpDir/${it.name}" }
         stageCommands.add("cp $cpSources $appAgentDir/")

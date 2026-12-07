@@ -83,6 +83,60 @@ class HotReloadModelsTest {
             "[STOPPED] app=com.example.app",
             stopped.formatPlainText()
         )
+
+        val watchingWithTimings = HotReloadEvent.Watching(
+            appId = "com.example.app",
+            pid = 14230,
+            moduleCount = 81,
+            intervalMs = 300L,
+            startupTimings = StartupPhaseTimings(scanMs = 120, snapshotMs = 45, warmupMs = 18)
+        )
+        assertEquals(
+            "[WATCHING] app=com.example.app pid=14230 modules=81 interval=300ms scan=120 snapshot=45 warmup=18",
+            watchingWithTimings.formatPlainText()
+        )
+
+        val reloadedWithPhases = HotReloadEvent.Reloaded(
+            mode = ReloadMode.JVMTI_HOT_SWAP,
+            redefinedCount = 1,
+            newClassesCount = 0,
+            uiRefresh = UiRefreshMode.COMPOSE_HOT_RELOAD,
+            durationMs = 1840L,
+            phaseTimings = ReloadPhaseTimings(
+                compileMs = 620,
+                dependentsMs = 0,
+                diffMs = 40,
+                dexMs = 310,
+                pushMs = 380,
+                applyMs = 490
+            )
+        )
+        assertEquals(
+            "[RELOADED] mode=JVMTI_HOT_SWAP classes=1 new_classes=0 ui=COMPOSE_HOT_RELOAD duration=1840ms " +
+                "compile=620 dependents=0 diff=40 dex=310 push=380 apply=490",
+            reloadedWithPhases.formatPlainText()
+        )
+
+        val compileErrTimed = HotReloadEvent.CompileError(
+            module = ":app",
+            diagnostic = "Main.kt:10:5 Unresolved reference 'x'",
+            compileMs = 315L
+        )
+        assertEquals(
+            "[COMPILE_ERROR] module=:app compile=315 Main.kt:10:5 Unresolved reference 'x'",
+            compileErrTimed.formatPlainText()
+        )
+
+        val fallbackTimed = HotReloadEvent.FallbackReinstall(
+            reason = "RESOURCE_CHANGE",
+            files = listOf("strings.xml"),
+            durationMs = 4120L,
+            gradleInstallMs = 3890L
+        )
+        assertEquals(
+            "[FALLBACK_REINSTALL] reason=RESOURCE_CHANGE files=[strings.xml] duration=4120ms gradle_install=3890",
+            fallbackTimed.formatPlainText()
+        )
     }
 
     @Test

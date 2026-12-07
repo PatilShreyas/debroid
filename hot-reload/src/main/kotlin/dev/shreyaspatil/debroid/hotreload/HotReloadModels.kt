@@ -42,19 +42,44 @@ data class ClassDexPayload(
     val staticFieldUpdates: List<StaticFieldUpdate> = emptyList()
 )
 
+data class StartupPhaseTimings(
+    val scanMs: Long = 0L,
+    val snapshotMs: Long = 0L,
+    val warmupMs: Long = 0L
+)
+
+data class ReloadPhaseTimings(
+    val compileMs: Long = 0L,
+    val dependentsMs: Long = 0L,
+    val diffMs: Long = 0L,
+    val dexMs: Long = 0L,
+    val pushMs: Long = 0L,
+    val applyMs: Long = 0L
+) {
+    fun formatSuffix(): String =
+        " compile=$compileMs dependents=$dependentsMs diff=$diffMs dex=$dexMs push=$pushMs apply=$applyMs"
+}
+
 sealed class CompilationOutcome {
     data class Success(
         val classPayloads: List<ClassDexPayload>,
-        val combinedDexFile: File?
+        val combinedDexFile: File?,
+        val compileMs: Long = 0L,
+        val dependentsMs: Long = 0L,
+        val diffMs: Long = 0L,
+        val dexMs: Long = 0L
     ) : CompilationOutcome()
 
     data class StructuralIncompatible(
-        val reason: String
+        val reason: String,
+        val compileMs: Long = 0L,
+        val diffMs: Long = 0L
     ) : CompilationOutcome()
 
     data class Failure(
         val module: String,
-        val diagnostic: String
+        val diagnostic: String,
+        val compileMs: Long = 0L
     ) : CompilationOutcome()
 }
 
@@ -77,12 +102,23 @@ sealed class AgentExecutionResult {
         val redefinedCount: Int,
         val newClassesCount: Int,
         val uiRefresh: UiRefreshMode,
-        val runtimeError: String? = null
+        val runtimeError: String? = null,
+        val pushMs: Long = 0L,
+        val applyMs: Long = 0L
     ) : AgentExecutionResult()
 
-    data class StructuralIncompatible(val reason: String) : AgentExecutionResult()
+    data class StructuralIncompatible(
+        val reason: String,
+        val pushMs: Long = 0L,
+        val applyMs: Long = 0L
+    ) : AgentExecutionResult()
 
-    data class Error(val code: String, val message: String) : AgentExecutionResult()
+    data class Error(
+        val code: String,
+        val message: String,
+        val pushMs: Long = 0L,
+        val applyMs: Long = 0L
+    ) : AgentExecutionResult()
 }
 
 sealed class HotReloadEvent {
@@ -92,10 +128,14 @@ sealed class HotReloadEvent {
         val appId: String,
         val pid: Int,
         val moduleCount: Int,
-        val intervalMs: Long
+        val intervalMs: Long,
+        val startupTimings: StartupPhaseTimings? = null
     ) : HotReloadEvent() {
-        override fun formatPlainText(): String =
-            "[WATCHING] app=$appId pid=$pid modules=$moduleCount interval=${intervalMs}ms"
+        override fun formatPlainText(): String {
+            val base = "[WATCHING] app=$appId pid=$pid modules=$moduleCount interval=${intervalMs}ms"
+            val st = startupTimings ?: return base
+            return "$base scan=${st.scanMs} snapshot=${st.snapshotMs} warmup=${st.warmupMs}"
+        }
     }
 
     data class Reloading(
@@ -111,19 +151,25 @@ sealed class HotReloadEvent {
         val redefinedCount: Int,
         val newClassesCount: Int,
         val uiRefresh: UiRefreshMode,
-        val durationMs: Long
+        val durationMs: Long,
+        val phaseTimings: ReloadPhaseTimings? = null
     ) : HotReloadEvent() {
-        override fun formatPlainText(): String =
-            "[RELOADED] mode=${mode.name} classes=$redefinedCount new_classes=$newClassesCount " +
+        override fun formatPlainText(): String {
+            val base = "[RELOADED] mode=${mode.name} classes=$redefinedCount new_classes=$newClassesCount " +
                 "ui=${uiRefresh.name} duration=${durationMs}ms"
+            return if (phaseTimings != null) base + phaseTimings.formatSuffix() else base
+        }
     }
 
     data class CompileError(
         val module: String,
-        val diagnostic: String
+        val diagnostic: String,
+        val compileMs: Long? = null
     ) : HotReloadEvent() {
-        override fun formatPlainText(): String =
-            "[COMPILE_ERROR] module=$module $diagnostic"
+        override fun formatPlainText(): String {
+            val timingPart = if (compileMs != null) " compile=$compileMs" else ""
+            return "[COMPILE_ERROR] module=$module$timingPart $diagnostic"
+        }
     }
 
     data class RuntimeError(
@@ -136,10 +182,14 @@ sealed class HotReloadEvent {
     data class FallbackReinstall(
         val reason: String,
         val files: List<String>,
-        val durationMs: Long
+        val durationMs: Long,
+        val gradleInstallMs: Long? = null
     ) : HotReloadEvent() {
-        override fun formatPlainText(): String =
-            "[FALLBACK_REINSTALL] reason=$reason files=[${files.joinToString(", ")}] duration=${durationMs}ms"
+        override fun formatPlainText(): String {
+            val joinedFiles = files.joinToString(", ")
+            val base = "[FALLBACK_REINSTALL] reason=$reason files=[$joinedFiles] duration=${durationMs}ms"
+            return if (gradleInstallMs != null) "$base gradle_install=$gradleInstallMs" else base
+        }
     }
 
     data class Error(

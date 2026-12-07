@@ -174,8 +174,10 @@ class CoreLibraryDesugarResolverTest {
             assertTrue("--lib" in firstD8)
             assertTrue("--desugared-lib" in firstD8)
 
-            // Verify $$ExternalSyntheticBackport0 was renamed to unique $$ExternalSyntheticBp<TOKEN>_0
-            assertTrue(payloads.any { it.className.contains("\$\$ExternalSyntheticBp") && it.className.endsWith("_0") })
+            // Verify $$ExternalSyntheticBackport0 was renamed to sort-preserving $$ExternalSyntheticBac<TOKEN>0
+            assertTrue(
+                payloads.any { it.className.contains("\$\$ExternalSyntheticBac") && it.className.endsWith("0") }
+            )
         } finally {
             System.setProperty("user.home", prevGradleUserHome)
         }

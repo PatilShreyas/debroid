@@ -82,6 +82,66 @@ data class GradleProjectLayout(
         return findTransitiveDependents(changedModules, modules)
     }
 
+    fun filterReachableForApp(
+        appId: String,
+        appClasspathEntries: List<String> = emptyList()
+    ): GradleProjectLayout {
+        if (modules.size <= 1) return this
+        val appModule = findAppModule(appId) ?: return this
+        if (appClasspathEntries.isEmpty() && appModule.dependencies.isEmpty()) {
+            return this
+        }
+
+        val moduleByPath = modules.associateBy { it.gradlePath }
+        val normalizedCp = appClasspathEntries.mapNotNull { entry ->
+            runCatching { File(entry).canonicalFile.path }.getOrNull()
+        }
+
+        val buildLogicDeps = if (appClasspathEntries.isEmpty()) {
+            GradleProjectScanner.scanConventionPluginProjectDeps(rootDir, moduleByPath.keys)
+        } else {
+            emptySet()
+        }
+
+        val visited = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+
+        fun enqueue(path: String) {
+            val target = moduleByPath[path] ?: return
+            if (target != appModule && target.type == ModuleType.ANDROID_APP) return
+            if (visited.add(path)) {
+                queue.addLast(path)
+            }
+        }
+
+        enqueue(appModule.gradlePath)
+        if (normalizedCp.isNotEmpty()) {
+            for (mod in modules) {
+                val modCanonical = runCatching { mod.moduleDir.canonicalFile.path }.getOrElse { mod.moduleDir.path }
+                val modPrefix = "$modCanonical${File.separator}"
+                if (normalizedCp.any { cp -> cp == modCanonical || cp.startsWith(modPrefix) }) {
+                    enqueue(mod.gradlePath)
+                }
+            }
+        }
+        buildLogicDeps.forEach(::enqueue)
+
+        while (queue.isNotEmpty()) {
+            val currPath = queue.removeFirst()
+            val curr = moduleByPath[currPath] ?: continue
+            for (dep in curr.dependencies) {
+                enqueue(dep)
+            }
+        }
+
+        val filtered = modules.filter { it.gradlePath in visited }
+        return if (filtered.isEmpty() || filtered.size == modules.size) {
+            this
+        } else {
+            copy(modules = filtered)
+        }
+    }
+
     fun resolveModuleForFile(file: File): GradleModule? {
         val canonicalPath = file.canonicalFile.path
         return sortedByDepth.firstOrNull { module ->
@@ -235,6 +295,7 @@ data class GradleProjectLayout(
 object GradleProjectScanner {
     private const val GRADLE_QUERY_TIMEOUT_SECONDS = 30L
     private const val MODULE_LINE_PREFIX = "DEBROID_MODULE|"
+    private const val SETTINGS_MODULE_LINE_PREFIX = "DEBROID_SETTINGS_MODULE|"
     private const val INCLUDED_BUILD_LINE_PREFIX = "DEBROID_INCLUDED_BUILD|"
 
     private val ignoredDirNames = setOf(
@@ -303,7 +364,8 @@ object GradleProjectScanner {
     fun scan(
         startDir: File,
         commandRunner: CommandRunner? = null,
-        gradleConfig: GradleExecutionConfig = GradleExecutionConfig()
+        gradleConfig: GradleExecutionConfig = GradleExecutionConfig(),
+        refresh: Boolean = false
     ): GradleProjectLayout {
         val rootDir = findGradleRoot(startDir.canonicalFile) ?: startDir.canonicalFile
         var effectiveConfig = if (gradleConfig.javaHome != null) {
@@ -315,8 +377,12 @@ object GradleProjectScanner {
                 extraGradleArgs = gradleConfig.extraGradleArgs
             )
         }
+        if (refresh) {
+            GradleLayoutDiskCache.invalidate(rootDir, effectiveConfig)
+            KotlinCompileArgsRecorder.clearProjectCache(rootDir)
+        }
         val gradleWrapper = findGradleWrapper(rootDir)
-        val useDiskCache = commandRunner == null && gradleWrapper != null
+        val useDiskCache = !refresh && commandRunner == null && gradleWrapper != null
         if (useDiskCache) {
             GradleLayoutDiskCache.tryLoad(rootDir, effectiveConfig)?.let { return it }
         }
@@ -423,14 +489,17 @@ object GradleProjectScanner {
 
         try {
             initScript.writeText(buildGradleInitScript())
+            val isolatedProjects = isIsolatedProjectsEnabled(rootDir, gradleConfig)
             val cmd = buildList {
                 add(gradleBin)
-                add("help")
+                add(":help")
                 add("-I")
                 add(initScript.absolutePath)
                 add("-q")
                 add("--console=plain")
-                add("--no-configuration-cache")
+                if (!isolatedProjects && "--configure-on-demand" !in gradleConfig.extraGradleArgs) {
+                    add("--configure-on-demand")
+                }
                 add("-p")
                 add(rootDir.absolutePath)
                 addAll(gradleConfig.buildJvmAndExtraFlags())
@@ -450,58 +519,31 @@ object GradleProjectScanner {
         }
     }
 
+    private fun isIsolatedProjectsEnabled(rootDir: File, gradleConfig: GradleExecutionConfig): Boolean {
+        if (gradleConfig.extraGradleArgs.any { it.contains("isolated-projects=true") }) return true
+        val propsFile = File(rootDir, "gradle.properties")
+        if (!propsFile.isFile) return false
+        val text = runCatching { propsFile.readText() }.getOrDefault("")
+        return Regex("""org\.gradle\.unsafe\.isolated-projects\s*=\s*true""").containsMatchIn(text)
+    }
+
     private fun buildGradleInitScript(): String = """
-        gradle.projectsEvaluated { g ->
-            def isIncluded = (g.parent != null)
-            def buildRootPath = isIncluded ? g.rootProject.projectDir.canonicalPath : ""
-            g.rootProject.allprojects { p ->
-                def isPluginBuild = p.plugins.hasPlugin("org.gradle.kotlin.kotlin-dsl") ||
-                    p.plugins.hasPlugin("java-gradle-plugin") ||
-                    p.plugins.hasPlugin("com.android.test")
-                if (!isPluginBuild && p.name != "buildSrc" && p.name != "build-logic") {
-                    def isRoot = (p == g.rootProject)
-                    def hasChildren = !g.rootProject.subprojects.isEmpty() || !g.includedBuilds.isEmpty()
-                    if (!isRoot || !hasChildren || p.file("src").isDirectory()) {
-                        def type = "UNKNOWN"
-                        if (p.plugins.hasPlugin("com.android.application")) {
-                            type = "ANDROID_APP"
-                        } else if (p.plugins.hasPlugin("com.android.library") ||
-                                   p.plugins.hasPlugin("com.android.kotlin.multiplatform.library") ||
-                                   p.plugins.hasPlugin("com.android.dynamic-feature")) {
-                            type = "ANDROID_LIBRARY"
-                        } else if (p.plugins.hasPlugin("org.jetbrains.kotlin.jvm") ||
-                                   p.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") ||
-                                   p.plugins.hasPlugin("java-library") ||
-                                   p.plugins.hasPlugin("java")) {
-                            type = "KOTLIN_JVM"
-                        }
-                        def deps = new LinkedHashSet<String>()
-                        p.configurations.each { conf ->
-                            try {
-                                conf.dependencies.each { dep ->
-                                    if (dep.hasProperty("dependencyProject") && dep.dependencyProject != null) {
-                                        def dp = dep.dependencyProject
-                                        def dpPath = dp.hasProperty("buildTreePath") ? dp.buildTreePath.toString() : dp.path.toString()
-                                        deps.add(dpPath)
-                                    } else if (dep.hasProperty("path") && dep.path != null && dep.path.toString().startsWith(":")) {
-                                        deps.add(dep.path.toString())
-                                    } else if (dep.name != null) {
-                                        def grp = (dep.group != null) ? dep.group.toString() : ""
-                                        if (!grp.isEmpty()) {
-                                            deps.add("COORD:" + grp + ":" + dep.name.toString())
-                                        }
-                                        deps.add("ARTIFACT:" + dep.name.toString())
-                                    }
-                                }
-                            } catch (Throwable ignored) {}
-                        }
-                        def treePath = p.hasProperty("buildTreePath") ? p.buildTreePath.toString() : p.path.toString()
-                        def localPath = p.path.toString()
-                        def coord = ((p.group != null) ? p.group.toString() : "") + ":" + p.name.toString()
-                        println("$MODULE_LINE_PREFIX" + treePath + "|" + p.projectDir.canonicalPath + "|" + type + "|" + deps.join(",") + "|" + buildRootPath + "|" + localPath + "|" + coord)
-                    }
+        gradle.settingsEvaluated { s ->
+            def isInc = (s.gradle.parent != null)
+            def ibRootPath = isInc ? s.rootDir.canonicalPath : ""
+            def prefix = isInc ? (":" + s.rootProject.name) : ""
+            def dumpDescriptor
+            dumpDescriptor = { desc ->
+                if (desc.name != "buildSrc" && desc.name != "build-logic") {
+                    def treePath = (desc.path == ":") ? (isInc ? prefix : ":") : (prefix + desc.path)
+                    def hasChildren = !desc.children.isEmpty()
+                    println("$SETTINGS_MODULE_LINE_PREFIX" + treePath + "|" + desc.projectDir.canonicalPath + "|" + hasChildren + "|" + ibRootPath + "|" + desc.path)
+                    desc.children.each { child -> dumpDescriptor(child) }
                 }
             }
+            dumpDescriptor(s.rootProject)
+        }
+        gradle.projectsLoaded { g ->
             g.includedBuilds.each { ib ->
                 if (ib.name != "build-logic" && ib.name != "buildSrc") {
                     println("$INCLUDED_BUILD_LINE_PREFIX" + ib.name + "|" + ib.projectDir.canonicalPath)
@@ -510,12 +552,21 @@ object GradleProjectScanner {
         }
     """.trimIndent()
 
+    private data class RawSettingsDescriptor(
+        val rawTreePath: String,
+        val dir: File,
+        val hasChildren: Boolean,
+        val ibRoot: File?,
+        val localPath: String
+    )
+
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MagicNumber")
     internal fun parseGradleQueryOutput(rootDir: File, output: String): List<GradleModule>? {
         val modulesByPath = LinkedHashMap<String, GradleModule>()
         val rawDepsByPath = mutableMapOf<String, Set<String>>()
         val coordToPath = mutableMapOf<String, String>()
         val directIncludedBuilds = mutableListOf<Pair<String, File>>()
+        val settingsDescriptors = mutableListOf<RawSettingsDescriptor>()
 
         for (rawLine in output.lineSequence()) {
             val line = rawLine.trim()
@@ -553,6 +604,16 @@ object GradleProjectScanner {
                     )
                     rawDepsByPath[gradlePath] = deps
                 }
+            } else if (line.startsWith(SETTINGS_MODULE_LINE_PREFIX)) {
+                val parts = line.removePrefix(SETTINGS_MODULE_LINE_PREFIX).split('|')
+                if (parts.size >= 5) {
+                    val rawPath = parts[0].trim()
+                    val dir = File(parts[1].trim()).canonicalFile
+                    val hasChildren = parts[2].trim().equals("true", ignoreCase = true)
+                    val ibRoot = parts[3].trim().takeIf { it.isNotEmpty() }?.let { File(it).canonicalFile }
+                    val localPath = parts[4].trim().ifEmpty { rawPath }
+                    settingsDescriptors.add(RawSettingsDescriptor(rawPath, dir, hasChildren, ibRoot, localPath))
+                }
             } else if (line.startsWith(INCLUDED_BUILD_LINE_PREFIX)) {
                 val parts = line.removePrefix(INCLUDED_BUILD_LINE_PREFIX).split('|')
                 if (parts.size >= 2) {
@@ -574,10 +635,41 @@ object GradleProjectScanner {
         }
 
         val allIncludedBuilds = collectAllIncludedBuildsRecursively(rootDir, directIncludedBuilds)
+        val ibPrefixByDir = allIncludedBuilds.associate { (prefix, dir) -> dir to prefix }
+
+        for (desc in settingsDescriptors) {
+            if (desc.dir.name in ignoredDirNames || !desc.dir.isDirectory) continue
+            val buildScript = findBuildScript(desc.dir)
+            if (buildScript != null && isPluginBuildScript(buildScript)) continue
+            val hasSrcDir = File(desc.dir, "src").isDirectory
+            val isGroupingOnly = (desc.hasChildren || (desc.dir == rootDir && allIncludedBuilds.isNotEmpty())) &&
+                !hasSrcDir
+            if (isGroupingOnly || (buildScript == null && !hasSrcDir)) continue
+
+            val gradlePath = if (desc.ibRoot != null) {
+                val prefix = ibPrefixByDir[desc.ibRoot] ?: desc.ibRoot.name
+                val suffix = if (desc.localPath == ":") "" else desc.localPath
+                ":${prefix.trimStart(':')}$suffix"
+            } else {
+                if (desc.rawTreePath.startsWith(":")) desc.rawTreePath else ":${desc.rawTreePath}"
+            }
+            if (modulesByPath.values.none { it.moduleDir == desc.dir }) {
+                modulesByPath[gradlePath] = GradleModule(
+                    gradlePath = gradlePath,
+                    moduleDir = desc.dir,
+                    type = classifyModuleType(buildScript, desc.dir),
+                    includedBuildRoot = desc.ibRoot,
+                    localGradlePath = desc.localPath
+                )
+            }
+        }
+
         val includedBuildPaths = mutableSetOf<String>()
+        val includedBuildDirs = mutableSetOf<File>()
         for ((_, module) in modulesByPath) {
             if (module.includedBuildRoot != null) {
                 includedBuildPaths.add(module.gradlePath)
+                includedBuildDirs.add(module.moduleDir)
             }
         }
         for ((ibPrefix, ibDir) in allIncludedBuilds) {
@@ -586,6 +678,7 @@ object GradleProjectScanner {
                 if (modulesByPath.values.none { it.moduleDir == ibMod.moduleDir }) {
                     modulesByPath[ibMod.gradlePath] = ibMod
                     includedBuildPaths.add(ibMod.gradlePath)
+                    includedBuildDirs.add(ibMod.moduleDir)
                 }
             }
         }
@@ -595,7 +688,7 @@ object GradleProjectScanner {
         val artifactNameMap = modulesByPath.values
             .filter { it.gradlePath in includedBuildPaths }
             .associate { mod -> mod.moduleDir.name to mod.gradlePath }
-        return modulesByPath.values.map { mod ->
+        val withEvaluatedDeps = modulesByPath.values.map { mod ->
             val rawDeps = rawDepsByPath[mod.gradlePath].orEmpty()
             val resolvedDeps = rawDeps.mapNotNull { token ->
                 when {
@@ -612,6 +705,23 @@ object GradleProjectScanner {
             }.toSet()
             mod.copy(dependencies = resolvedDeps)
         }
+        return populateStaticIncludedBuildDeps(withEvaluatedDeps, includedBuildDirs)
+    }
+
+    internal fun scanConventionPluginProjectDeps(rootDir: File, knownPaths: Set<String>): Set<String> {
+        val buildLogicDir = File(rootDir, "build-logic")
+        if (!buildLogicDir.isDirectory) return emptySet()
+        val found = LinkedHashSet<String>()
+        buildLogicDir.walkTopDown()
+            .filter { it.isFile && (it.extension == "kt" || it.extension == "kts") }
+            .forEach { file ->
+                val text = runCatching { file.readText() }.getOrDefault("")
+                for (match in projectDepRegex.findAll(text)) {
+                    val path = match.groupValues[1].let { if (it.startsWith(":")) it else ":$it" }
+                    if (path in knownPaths) found.add(path)
+                }
+            }
+        return found
     }
 
     private fun collectAllIncludedBuildsRecursively(
@@ -997,10 +1107,14 @@ object GradleProjectScanner {
 }
 
 private object GradleLayoutDiskCache {
-    private const val CACHE_VERSION = "v2"
+    private const val CACHE_VERSION = "v3"
     private const val HASH_BYTES = 8
     private const val MODULE_PREFIX = "MODULE|"
     private const val EXPECTED_MODULE_PARTS = 6
+
+    fun invalidate(rootDir: File, gradleConfig: GradleExecutionConfig) {
+        runCatching { cacheFileFor(rootDir, gradleConfig).delete() }
+    }
 
     fun tryLoad(rootDir: File, gradleConfig: GradleExecutionConfig): GradleProjectLayout? = runCatching {
         val cacheFile = cacheFileFor(rootDir, gradleConfig)

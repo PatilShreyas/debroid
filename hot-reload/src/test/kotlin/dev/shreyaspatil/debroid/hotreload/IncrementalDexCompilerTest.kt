@@ -426,10 +426,10 @@ class IncrementalDexCompilerTest {
             ),
             pass2Classes
         )
-        // Verify buildCombinedDex merges per-class .dex files instead of re-compiling .class files
-        val combinedD8Cmd = d8Commands.last()
-        assertTrue(combinedD8Cmd.filter { it.endsWith(".dex") }.size == 2)
-        assertTrue(combinedD8Cmd.none { it.endsWith(".class") })
+        // Verify D8 ran only ONCE with --file-per-class (no second buildCombinedDex merge call)
+        assertEquals(1, d8Commands.size)
+        assertTrue("--file-per-class" in d8Commands.single())
+        assertEquals(null, pass2Success.combinedDexFile)
 
         // Pass 3: Editing ViewModel again must NOT revert $DefaultImpls to kotlinc's $jd bridge
         val pass3Outcome = compiler.compileAndDex(
@@ -750,9 +750,10 @@ class IncrementalDexCompilerTest {
         val srcFile = File(appDir, "src/main/kotlin/com/example/app/NiaAppState.kt")
 
         val incompatible = compiler.compileAndDex(mapOf(appModule to listOf(srcFile)), File(tempDir, "pf_s1"))
+        assertTrue(incompatible is CompilationOutcome.StructuralIncompatible)
         assertEquals(
-            CompilationOutcome.StructuralIncompatible("INTERFACE_HIERARCHY_CHANGED:NiaAppState"),
-            incompatible
+            "INTERFACE_HIERARCHY_CHANGED:NiaAppState",
+            (incompatible as CompilationOutcome.StructuralIncompatible).reason
         )
         assertEquals(0, d8Invocations)
 

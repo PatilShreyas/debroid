@@ -726,6 +726,14 @@ object CliRunner {
             help = "Extra arguments forwarded to all Gradle invocations " +
                 "(e.g., --gradle-args=\"-Pfoo=bar --offline\"). May be specified multiple times."
         ).multipleOption()
+        private val refresh by option(
+            "--refresh",
+            help = "Discard cached project layout and recorded Kotlin compiler arguments before starting."
+        ).flag(default = false)
+        private val verbose by option(
+            "--verbose",
+            help = "Emit detailed per-phase compiler, D8, and Gradle diagnostic lines to stderr."
+        ).flag(default = false)
 
         override fun run() {
             val explicitJavaHome = javaHome?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
@@ -749,16 +757,18 @@ object CliRunner {
                 once = once,
                 allowFallback = !noFallback,
                 javaHome = explicitJavaHome,
-                gradleArgs = parsedGradleArgs
+                gradleArgs = parsedGradleArgs,
+                refresh = refresh,
+                verbose = verbose
             )
-            if (once && sessionFactory == null) {
+            if (once && sessionFactory == null && !refresh) {
                 val synced = HotReloadSyncCoordinator.trySyncWithRunningWatcher(config) { line ->
                     println(line)
                     System.out.flush()
                 }
                 if (synced) return
             }
-            val session = sessionFactory?.invoke(config) ?: HotReloadSession(config)
+            val session = sessionFactory?.invoke(config) ?: HotReloadSession.create(config)
             Runtime.getRuntime().addShutdownHook(Thread { session.stop() })
             session.run { event ->
                 println(event.formatPlainText())

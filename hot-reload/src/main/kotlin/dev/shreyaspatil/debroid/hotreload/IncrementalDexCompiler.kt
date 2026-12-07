@@ -24,9 +24,13 @@ class IncrementalDexCompiler(
     private val commandRunner: CommandRunner = DefaultCommandRunner(),
     private val d8PathProvider: () -> String = { findD8Executable() },
     gradleConfig: GradleExecutionConfig = GradleExecutionConfig(),
-    private val deviceApkFallbackProvider: (() -> File?)? = null
+    private val deviceApkFallbackProvider: (() -> File?)? = null,
+    private val verboseLogger: HotReloadVerboseLogger? = null
 ) {
     private var activeGradleConfig: GradleExecutionConfig = gradleConfig
+    var dependentReloadingListener: ((HotReloadEvent.Reloading) -> Unit)? = null
+    private val snapshotLock = Any()
+    private val recordingLocksByModule = ConcurrentHashMap<String, Any>()
     private data class ClassFileMeta(
         val lastModified: Long,
         val length: Long,
@@ -37,6 +41,7 @@ class IncrementalDexCompiler(
     private val classBytesByModule = mutableMapOf<String, MutableMap<String, ByteArray>>()
     private val apkBaselineMetaByModule = mutableMapOf<String, Map<String, ClassFileMeta>>()
     private val apkBaselineBytesByModule = mutableMapOf<String, Map<String, ByteArray>>()
+    private val sessionPatchDirsByModule = mutableMapOf<String, MutableList<File>>()
     private val dexBytesByModule = mutableMapOf<String, MutableMap<String, ByteArray>>()
     private val baselineDexFilesByModule = mutableMapOf<String, Map<String, File>>()
     private val baselineDexMembersByClassName = mutableMapOf<String, AdditiveClassMerger.DexClassMembers>()
@@ -54,15 +59,21 @@ class IncrementalDexCompiler(
         mutableMapOf<String, MutableMap<String, String>>()
     private val kspChangeDetector = KspChangeDetector()
     private var desugarD8Config: CoreLibraryDesugarResolver.DesugarD8Config? = null
+    private var resolvedAppD8: AppD8Resolver.ResolvedAppD8? = null
     private var appMergedDexIndexed = false
     private var reloadGeneration = 0
+    private var patchDirCounter = 0
     private var classRenameCounter = 0
 
     companion object {
         private const val COMPILE_TIMEOUT_SECONDS = 120L
         private const val D8_TIMEOUT_SECONDS = 30L
         private const val DEFAULT_MIN_API = 26
+        private const val MIN_NO_CLASSPATH_API = 24
         private const val MIN_VERBOSE_SYNTHETIC_D8_MAJOR = 37
+        private const val MIN_VERBOSE_R8_MAJOR_9 = 9
+        private const val MIN_VERBOSE_R8_MAJOR_8 = 8
+        private const val MIN_VERBOSE_R8_MINOR_3 = 3
         private const val DEX_HEADER_MIN_BYTES = 32
         private const val DEX_CHECKSUM_OFFSET = 8
         private const val DEX_SIGNATURE_OFFSET = 12
@@ -70,11 +81,12 @@ class IncrementalDexCompiler(
         private const val TOKEN_SHIFT_BITS = 8
         private const val POSITIVE_LONG_MASK = 0x7FFFFFFFL
         private const val BASE36_RADIX = 36
-        private const val MARKER_TOKEN_LENGTH = 5
+        private const val LAMBDA_TOKEN_LENGTH = 3
+        private const val BACKPORT_TOKEN_LENGTH = 5
         private const val DEFAULT_SYNTHETIC_MARKER = "\$\$ExternalSyntheticLambda"
         private const val DEFAULT_BACKPORT_MARKER = "\$\$ExternalSyntheticBackport"
         private const val R8_SYNTHESIZED_ANNOTATION = "Lcom/android/tools/r8/annotations/SynthesizedClass"
-        private const val R8_SYNTHESIZED_NEUTRALIZED = "Lcom/android/tools/r8/annotations/SynthesizedClast"
+        private const val R8_SYNTHESIZED_NEUTRALIZED = "Lcom/android/tools/r8/annotations/SynthesizedClas_"
         private val kotlincErrorRegex = Regex("""^\s*e:\s*(?:file://)?([^\s:]+):(\d+):(\d+)\s*(.+)""")
         private val taskNotFoundRegex = Regex(
             """Task\s+'([^']+)'\s+not found in (?:project|root project)\s+'([^']+)'""",
@@ -126,6 +138,7 @@ class IncrementalDexCompiler(
         knownModulesByPath.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        clearSessionPatchDirectories(modules)
         appMergedDexIndexed = false
 
         for (module in modules) {
@@ -139,17 +152,86 @@ class IncrementalDexCompiler(
                 extraGradleArgs = activeGradleConfig.extraGradleArgs
             )
         }
+        val d8Path = d8PathProvider()
         desugarD8Config = CoreLibraryDesugarResolver.resolve(projectRoot, modules, ::resolveModuleVariant)
+        resolvedAppD8 = if (commandRunner is DefaultCommandRunner) {
+            AppD8Resolver.resolve(modules, ::resolveModuleVariant, d8Path)
+        } else {
+            null
+        }
+        resolvedAppD8?.let { appD8 ->
+            verboseLogger?.log(
+                "resolved app D8 jar=${appD8.d8Jar.name} version=${appD8.d8Version} minApi=${appD8.apkMinApi}"
+            )
+        }
         kspChangeDetector.snapshotModules(modules, ::resolveModuleVariant)
 
-        val d8Path = d8PathProvider()
-        InProcessD8Runner.warmUpAsync(d8Path, d8BaseFlags(d8Path))
-        if (commandRunner is DefaultCommandRunner) {
-            InProcessGradleRunner.warmUpAsync(
-                projectRoot = projectRoot,
-                javaHome = activeGradleConfig.javaHome,
-                initialArgs = listOf("--console=plain") + activeGradleConfig.buildJvmAndExtraFlags()
-            )
+        InProcessD8Runner.warmUpAsync(resolvedAppD8?.d8Jar, d8Path, d8BaseFlags(d8Path))
+        if (commandRunner is DefaultCommandRunner && hasGradleWrapper()) {
+            warmUpAppKotlinCompilerAsync(modules)
+        }
+    }
+
+    private fun hasGradleWrapper(): Boolean =
+        File(projectRoot, "gradlew").isFile || File(projectRoot, "gradlew.bat").isFile
+
+    private fun moduleRecordLock(modulePath: String): Any =
+        recordingLocksByModule.computeIfAbsent(modulePath) { Any() }
+
+    fun tryLoadCachedAppClasspath(appModule: GradleModule): List<String> {
+        val modVar = resolveModuleVariant(appModule)
+        val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
+        val task = resolveKotlinCompileTask(appModule, modVar, capVar)
+        return KotlinCompileArgsRecorder.tryLoadCached(projectRoot, appModule, task, activeGradleConfig)
+            ?.classpathEntries
+            .orEmpty()
+    }
+
+    private fun warmUpAppKotlinCompilerAsync(modules: Collection<GradleModule>) {
+        val appModule = modules.firstOrNull { it.type == ModuleType.ANDROID_APP } ?: return
+        val modVar = resolveModuleVariant(appModule)
+        val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
+        val task = resolveKotlinCompileTask(appModule, modVar, capVar)
+        val cached = KotlinCompileArgsRecorder.tryLoadCached(projectRoot, appModule, task, activeGradleConfig)
+        if (cached != null) {
+            WarmKotlinCompiler.warmUpAsync(cached.kotlinVersion, logger = verboseLogger)
+            return
+        }
+        Thread {
+            runCatching {
+                synchronized(snapshotLock) {
+                    if (appModule.gradlePath !in classMetaByModule) {
+                        snapshotSingleModule(appModule)
+                    }
+                }
+                val recorded = synchronized(moduleRecordLock(appModule.gradlePath)) {
+                    KotlinCompileArgsRecorder.getOrRecord(
+                        projectRoot = projectRoot,
+                        module = appModule,
+                        modVariant = modVar,
+                        taskName = task,
+                        classOutputDirsToPreserve = candidateClassDirs(appModule, modVar),
+                        gradleBin = resolveGradleWrapper(),
+                        gradleConfig = activeGradleConfig,
+                        commandRunner = commandRunner,
+                        logger = verboseLogger
+                    )
+                }
+                if (recorded != null) {
+                    WarmKotlinCompiler.warmUpAsync(recorded.kotlinVersion, logger = verboseLogger)
+                }
+            }
+        }.apply {
+            name = "debroid-record-app-compile-args"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun clearSessionPatchDirectories(modules: Collection<GradleModule>) {
+        sessionPatchDirsByModule.clear()
+        for (mod in modules) {
+            runCatching { File(mod.moduleDir, "build/tmp/debroid-hotreload/patches").deleteRecursively() }
         }
     }
 
@@ -225,6 +307,7 @@ class IncrementalDexCompiler(
         editedModulesAndFiles: Map<GradleModule, List<File>>,
         stagingDir: File
     ): CompilationOutcome {
+        val diffStartMs = System.currentTimeMillis()
         for (module in editedModulesAndFiles.keys) {
             if (module.gradlePath !in apkBaselineMetaByModule) {
                 snapshotSingleModule(module)
@@ -242,13 +325,25 @@ class IncrementalDexCompiler(
         }
 
         val collected = when (val res = collectModifiedClasses(allTargetModules)) {
-            is ClassCollectionResult.Incompatible -> return CompilationOutcome.StructuralIncompatible(res.reason)
+            is ClassCollectionResult.Incompatible -> {
+                return CompilationOutcome.StructuralIncompatible(
+                    reason = res.reason,
+                    diffMs = System.currentTimeMillis() - diffStartMs
+                )
+            }
             is ClassCollectionResult.Collected -> res.entries
         }
+        val diffMs = System.currentTimeMillis() - diffStartMs
         if (collected.isEmpty()) {
-            return CompilationOutcome.Success(emptyList(), null)
+            return CompilationOutcome.Success(emptyList(), null, diffMs = diffMs)
         }
-        return packageDexPayloads(collected, stagingDir)
+        val dexStartMs = System.currentTimeMillis()
+        val packaged = packageDexPayloads(collected, stagingDir)
+        val dexMs = System.currentTimeMillis() - dexStartMs
+        return when (packaged) {
+            is CompilationOutcome.Success -> packaged.copy(diffMs = diffMs, dexMs = dexMs)
+            else -> packaged
+        }
     }
 
     private fun ensureAppMergedDexIndexed() {
@@ -424,99 +519,384 @@ class IncrementalDexCompiler(
         changesByModule: Map<GradleModule, List<File>>,
         stagingDir: File
     ): CompilationOutcome {
-        for (module in changesByModule.keys) {
-            if (module.gradlePath !in classMetaByModule) {
-                snapshotSingleModule(module)
+        val compileStartMs = System.currentTimeMillis()
+        synchronized(snapshotLock) {
+            for (module in changesByModule.keys) {
+                if (module.gradlePath !in classMetaByModule) {
+                    snapshotSingleModule(module)
+                }
             }
         }
 
+        val primaryCompileRes = compilePrimaryModules(changesByModule)
+        val compileMs = System.currentTimeMillis() - compileStartMs
+        if (primaryCompileRes.isFailure) {
+            val rawError = primaryCompileRes.exceptionOrNull()?.message.orEmpty()
+            val firstModule = changesByModule.keys.firstOrNull()?.gradlePath ?: ":app"
+            return CompilationOutcome.Failure(
+                module = firstModule,
+                diagnostic = extractDiagnostic(rawError),
+                compileMs = compileMs
+            )
+        }
+        kspChangeDetector.recordSuccessfulCompile(changesByModule.values.flatten())
+
+        val diffStartMs = System.currentTimeMillis()
+        val primaryClasses = when (val res = collectModifiedClasses(changesByModule)) {
+            is ClassCollectionResult.Incompatible -> {
+                val diffMs = System.currentTimeMillis() - diffStartMs
+                return CompilationOutcome.StructuralIncompatible(res.reason, compileMs = compileMs, diffMs = diffMs)
+            }
+            is ClassCollectionResult.Collected -> res.entries
+        }
+        var diffMs = System.currentTimeMillis() - diffStartMs
+
+        val combinedClasses = LinkedHashMap<String, ModifiedClassEntry>()
+        for (entry in primaryClasses) {
+            combinedClasses[entry.className] = entry
+        }
+
+        val depOutcome = compileAffectedDependentsIfNeeded(
+            changesByModule = changesByModule,
+            primaryClasses = primaryClasses,
+            combinedClasses = combinedClasses,
+            onDependentReloading = dependentReloadingListener
+        )
+        if (depOutcome.incompatibleReason != null) {
+            return CompilationOutcome.StructuralIncompatible(
+                reason = depOutcome.incompatibleReason,
+                compileMs = compileMs,
+                diffMs = diffMs + depOutcome.extraDiffMs
+            )
+        }
+        val dependentsMs = depOutcome.dependentsCompileMs
+        diffMs += depOutcome.extraDiffMs
+
+        val modifiedClassFiles = combinedClasses.values.toList()
+        if (modifiedClassFiles.isEmpty()) {
+            return CompilationOutcome.Success(
+                classPayloads = emptyList(),
+                combinedDexFile = null,
+                compileMs = compileMs,
+                dependentsMs = dependentsMs,
+                diffMs = diffMs,
+                dexMs = 0L
+            )
+        }
+
+        val dexStartMs = System.currentTimeMillis()
+        val packaged = packageDexPayloads(modifiedClassFiles, stagingDir)
+        val dexMs = System.currentTimeMillis() - dexStartMs
+        verboseLogger?.log(
+            "pass complete: classes=${modifiedClassFiles.size} compile=${compileMs}ms " +
+                "dependents=${dependentsMs}ms diff=${diffMs}ms dex=${dexMs}ms"
+        )
+        return when (packaged) {
+            is CompilationOutcome.Success -> packaged.copy(
+                compileMs = compileMs,
+                dependentsMs = dependentsMs,
+                diffMs = diffMs,
+                dexMs = dexMs
+            )
+            is CompilationOutcome.Failure -> packaged.copy(compileMs = compileMs)
+            is CompilationOutcome.StructuralIncompatible -> packaged.copy(compileMs = compileMs, diffMs = diffMs)
+        }
+    }
+
+    private data class DependentCompileStats(
+        val dependentsCompileMs: Long = 0L,
+        val extraDiffMs: Long = 0L,
+        val incompatibleReason: String? = null
+    )
+
+    private fun compilePrimaryModules(changesByModule: Map<GradleModule, List<File>>): Result<Unit> {
+        if (commandRunner is DefaultCommandRunner && canAttemptWarmKotlinCompile(changesByModule)) {
+            val warmRes = tryCompileModulesWithWarmKotlinc(changesByModule)
+            if (warmRes != null) {
+                return warmRes
+            }
+        }
+        return compileModulesViaGradle(changesByModule).map { }
+    }
+
+    private fun canAttemptWarmKotlinCompile(changesByModule: Map<GradleModule, List<File>>): Boolean {
+        if (!hasGradleWrapper() || changesByModule.isEmpty()) return false
+        val allFiles = changesByModule.values.flatten()
+        if (allFiles.isEmpty()) return false
+        val allExistingKotlin = allFiles.all { f ->
+            f.isFile && (f.extension.equals("kt", ignoreCase = true) || f.extension.equals("kts", ignoreCase = true))
+        }
+        if (!allExistingKotlin) return false
+
+        val kspExclusions = kspChangeDetector.buildKspExclusionFlags(changesByModule, ::resolveModuleVariant)
+        for (module in changesByModule.keys) {
+            val modVar = resolveModuleVariant(module)
+            val hasKspGenerated = File(module.moduleDir, "build/generated/ksp/$modVar").isDirectory
+            if (hasKspGenerated) {
+                val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
+                val expectedSkipSpec = "${module.gradlePath}:ksp${capVar}Kotlin"
+                if (expectedSkipSpec !in kspExclusions) {
+                    verboseLogger?.log("KSP skeleton changed in ${module.gradlePath}; falling back to Gradle compile")
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun tryCompileModulesWithWarmKotlinc(
+        changesByModule: Map<GradleModule, List<File>>
+    ): Result<Unit>? {
+        val orderedEntries = changesByModule.entries.toList()
+        val stagedPatches = mutableListOf<Pair<String, File>>()
+
+        for ((module, files) in orderedEntries) {
+            val modVar = resolveModuleVariant(module)
+            val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
+            val task = resolveKotlinCompileTask(module, modVar, capVar)
+            val baseDirs = candidateClassDirs(module, modVar)
+            val recorded = synchronized(moduleRecordLock(module.gradlePath)) {
+                KotlinCompileArgsRecorder.getOrRecord(
+                    projectRoot = projectRoot,
+                    module = module,
+                    modVariant = modVar,
+                    taskName = task,
+                    classOutputDirsToPreserve = baseDirs,
+                    gradleBin = resolveGradleWrapper(),
+                    gradleConfig = activeGradleConfig,
+                    commandRunner = commandRunner,
+                    logger = verboseLogger
+                )
+            } ?: return null
+
+            val priorPatches = collectPriorPatchDirsForModule(module)
+            val patchDir = File(
+                module.moduleDir,
+                "build/tmp/debroid-hotreload/patches/$modVar/patch_${++patchDirCounter}"
+            )
+            val compileRes = WarmKotlinCompiler.compileFiles(
+                recorded = recorded,
+                sourceFiles = files,
+                outputDir = patchDir,
+                priorPatchDirs = priorPatches,
+                moduleBaseClassDirs = baseDirs,
+                logger = verboseLogger
+            )
+            if (compileRes.isFailure) {
+                patchDir.deleteRecursively()
+                val errText = compileRes.exceptionOrNull()?.message.orEmpty()
+                val hasRealKotlincError = errText.lineSequence().any { kotlincErrorRegex.containsMatchIn(it) } ||
+                    errText.contains("error:", ignoreCase = true)
+                return if (hasRealKotlincError) {
+                    compileRes
+                } else {
+                    verboseLogger?.log("Warm kotlinc unavailable/failed ($errText); falling back to Gradle")
+                    null
+                }
+            }
+            stagedPatches.add(module.gradlePath to patchDir)
+            sessionPatchDirsByModule.getOrPut(module.gradlePath) { mutableListOf() }.add(patchDir)
+        }
+        return Result.success(Unit)
+    }
+
+    private fun collectPriorPatchDirsForModule(module: GradleModule): List<File> {
+        val result = ArrayList<File>()
+        sessionPatchDirsByModule[module.gradlePath]?.asReversed()?.let(result::addAll)
+        for (depPath in module.dependencies) {
+            sessionPatchDirsByModule[depPath]?.asReversed()?.let(result::addAll)
+        }
+        for ((path, dirs) in sessionPatchDirsByModule) {
+            if (path != module.gradlePath && path !in module.dependencies) {
+                result.addAll(dirs.asReversed())
+            }
+        }
+        return result
+    }
+
+    private fun compileModulesViaGradle(changesByModule: Map<GradleModule, List<File>>): Result<String> {
         val tasks = buildGradleTasksForModules(changesByModule)
         val gradlew = resolveGradleWrapper()
         val gradleFlags = listOf("--console=plain", "-p", projectRoot.absolutePath) +
             activeGradleConfig.buildJvmAndExtraFlags()
         val kspFlags = kspChangeDetector.buildKspExclusionFlags(changesByModule, ::resolveModuleVariant)
 
+        val t0 = System.currentTimeMillis()
         var compileResult = executeGradleCompile(gradlew, tasks, gradleFlags + kspFlags, changesByModule)
         if (compileResult.isFailure && kspFlags.isNotEmpty()) {
             val errText = compileResult.exceptionOrNull()?.message.orEmpty()
             if (shouldRetryWithoutKspSkip(errText)) {
-                val refreshedFlags = listOf("--console=plain", "-p", projectRoot.absolutePath) +
-                    activeGradleConfig.buildJvmAndExtraFlags()
-                compileResult = executeGradleCompile(gradlew, tasks, refreshedFlags, changesByModule)
+                compileResult = executeGradleCompile(gradlew, tasks, gradleFlags, changesByModule)
             }
         }
-        if (compileResult.isFailure) {
-            val rawError = compileResult.exceptionOrNull()?.message.orEmpty()
-            val firstModule = changesByModule.keys.firstOrNull()?.gradlePath ?: ":app"
-            return CompilationOutcome.Failure(
-                module = firstModule,
-                diagnostic = extractDiagnostic(rawError)
+        if (compileResult.isSuccess) {
+            for (mod in changesByModule.keys) {
+                sessionPatchDirsByModule.remove(mod.gradlePath)?.forEach { dir ->
+                    runCatching { dir.deleteRecursively() }
+                }
+            }
+        }
+        verboseLogger?.log(
+            "Gradle compile tasks=$tasks completed=${compileResult.isSuccess} in ${System.currentTimeMillis() - t0}ms"
+        )
+        return compileResult
+    }
+
+    private fun compileAffectedDependentsIfNeeded(
+        changesByModule: Map<GradleModule, List<File>>,
+        primaryClasses: List<ModifiedClassEntry>,
+        combinedClasses: LinkedHashMap<String, ModifiedClassEntry>,
+        onDependentReloading: ((HotReloadEvent.Reloading) -> Unit)?
+    ): DependentCompileStats {
+        if (primaryClasses.none { it.hasCrossModuleChange }) {
+            return DependentCompileStats()
+        }
+        return if (commandRunner is DefaultCommandRunner) {
+            compileDependentsFromBytecode(changesByModule, primaryClasses, combinedClasses, onDependentReloading)
+        } else {
+            compileDependentsViaMockGradle(changesByModule, primaryClasses, combinedClasses)
+        }
+    }
+
+    private fun compileDependentsFromBytecode(
+        changesByModule: Map<GradleModule, List<File>>,
+        primaryClasses: List<ModifiedClassEntry>,
+        combinedClasses: LinkedHashMap<String, ModifiedClassEntry>,
+        onDependentReloading: ((HotReloadEvent.Reloading) -> Unit)?
+    ): DependentCompileStats {
+        val depStartMs = System.currentTimeMillis()
+        val allEditedFiles = changesByModule.values.flatten().toSet()
+        val defaultTrigger = allEditedFiles.firstOrNull()?.name ?: "edited file"
+        val impacts = primaryClasses.map { entry ->
+            val triggerName = changesByModule[knownModulesByPath[entry.modulePath]]
+                ?.firstOrNull { entry.className.substringAfterLast('.').startsWith(it.nameWithoutExtension) }
+                ?.name
+                ?: defaultTrigger
+            BytecodeDependentFinder.TriggeredImpact(
+                triggerFileName = triggerName,
+                impact = ClassBytecodeAnalyzer.extractOutboundImpact(
+                    entry.previousClassBytes,
+                    entry.unpatchedCurrentBytes
+                )
             )
         }
-        kspChangeDetector.recordSuccessfulCompile(changesByModule.values.flatten())
-
-        val primaryClasses = when (val res = collectModifiedClasses(changesByModule)) {
-            is ClassCollectionResult.Incompatible -> return CompilationOutcome.StructuralIncompatible(res.reason)
-            is ClassCollectionResult.Collected -> res.entries
-        }
-        val combinedClasses = LinkedHashMap<String, ModifiedClassEntry>()
-        for (entry in primaryClasses) {
-            combinedClasses[entry.className] = entry
+        val noImpacts = impacts.all { it.impact.isEmpty() } &&
+            redirectedInterfacesByModule.values.all { it.isEmpty() }
+        if (noImpacts) {
+            return DependentCompileStats()
         }
 
+        val batches = BytecodeDependentFinder.findAffectedSourceFiles(
+            impacts = impacts,
+            watchedModules = knownModulesByPath.values,
+            alreadyEditedFiles = allEditedFiles,
+            classBytesForModule = ::getOrLoadModuleClassBytesForScan
+        )
+        var extraDiffMs = 0L
+        for (batch in batches) {
+            synchronized(snapshotLock) {
+                if (batch.module.gradlePath !in classMetaByModule) {
+                    snapshotSingleModule(batch.module)
+                }
+            }
+            onDependentReloading?.invoke(
+                HotReloadEvent.Reloading(
+                    modules = listOf(batch.module.gradlePath),
+                    files = batch.formatFileDescriptions()
+                )
+            )
+            val batchMap = mapOf(batch.module to batch.filesWithReasons.keys.toList())
+            if (compilePrimaryModules(batchMap).isSuccess) {
+                val d0 = System.currentTimeMillis()
+                when (val depRes = collectModifiedClasses(batchMap)) {
+                    is ClassCollectionResult.Incompatible -> {
+                        return DependentCompileStats(
+                            dependentsCompileMs = System.currentTimeMillis() - depStartMs,
+                            extraDiffMs = extraDiffMs + (System.currentTimeMillis() - d0),
+                            incompatibleReason = depRes.reason
+                        )
+                    }
+                    is ClassCollectionResult.Collected -> {
+                        extraDiffMs += (System.currentTimeMillis() - d0)
+                        depRes.entries.forEach { combinedClasses[it.className] = it }
+                    }
+                }
+            }
+        }
+        val totalDepCompileMs = (System.currentTimeMillis() - depStartMs - extraDiffMs).coerceAtLeast(0L)
+        return DependentCompileStats(dependentsCompileMs = totalDepCompileMs, extraDiffMs = extraDiffMs)
+    }
+
+    private fun compileDependentsViaMockGradle(
+        changesByModule: Map<GradleModule, List<File>>,
+        primaryClasses: List<ModifiedClassEntry>,
+        combinedClasses: LinkedHashMap<String, ModifiedClassEntry>
+    ): DependentCompileStats {
         val crossModuleChangedModules = primaryClasses.asSequence()
             .filter { it.hasCrossModuleChange }
             .mapNotNull { knownModulesByPath[it.modulePath] }
             .toSet()
-
-        if (crossModuleChangedModules.isNotEmpty() && knownModulesByPath.size > 1) {
-            val dependentModules = GradleProjectLayout.findTransitiveDependents(
+        val dependentModules = if (crossModuleChangedModules.isNotEmpty() && knownModulesByPath.size > 1) {
+            GradleProjectLayout.findTransitiveDependents(
                 changedModules = crossModuleChangedModules,
                 allModules = knownModulesByPath.values
             ).filter { it !in changesByModule.keys }
+        } else {
+            emptyList()
+        }
+        for (depModule in dependentModules) {
+            if (depModule.gradlePath !in classMetaByModule) {
+                snapshotSingleModule(depModule)
+            }
+        }
+        val activeDependents = dependentModules.filter { dep ->
+            classMetaByModule[dep.gradlePath]?.isNotEmpty() == true
+        }
+        if (activeDependents.isEmpty()) return DependentCompileStats()
 
-            if (dependentModules.isNotEmpty()) {
-                for (depModule in dependentModules) {
-                    if (depModule.gradlePath !in classMetaByModule) {
-                        snapshotSingleModule(depModule)
-                    }
+        val depStartMs = System.currentTimeMillis()
+        val depChanges = activeDependents.associateWith { emptyList<File>() }
+        val depTasks = buildGradleTasksForModules(depChanges)
+        val depKspFlags = activeDependents.mapNotNull { dep ->
+            val modVar = resolveModuleVariant(dep)
+            val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
+            val kspDir = File(dep.moduleDir, "build/generated/ksp/$modVar")
+            if (kspDir.isDirectory) listOf("-x", "${dep.gradlePath}:ksp${capVar}Kotlin") else null
+        }.flatten()
+        val gradlew = resolveGradleWrapper()
+        val depFlags = listOf("--console=plain", "-p", projectRoot.absolutePath) +
+            activeGradleConfig.buildJvmAndExtraFlags() + depKspFlags
+        val depResult = executeGradleCompile(gradlew, depTasks, depFlags, depChanges)
+        val depCompileMs = System.currentTimeMillis() - depStartMs
+        var extraDiff = 0L
+        if (depResult.isSuccess) {
+            val d0 = System.currentTimeMillis()
+            when (val depRes = collectModifiedClasses(depChanges)) {
+                is ClassCollectionResult.Incompatible -> {
+                    return DependentCompileStats(
+                        dependentsCompileMs = depCompileMs,
+                        extraDiffMs = System.currentTimeMillis() - d0,
+                        incompatibleReason = depRes.reason
+                    )
                 }
-                val activeDependents = dependentModules.filter { dep ->
-                    classMetaByModule[dep.gradlePath]?.isNotEmpty() == true
-                }
-                if (activeDependents.isNotEmpty()) {
-                    val depChanges = activeDependents.associateWith { emptyList<File>() }
-                    val depTasks = buildGradleTasksForModules(depChanges)
-                    val depKspFlags = activeDependents.mapNotNull { dep ->
-                        val modVar = resolveModuleVariant(dep)
-                        val capVar = modVar.replaceFirstChar { it.uppercaseChar() }
-                        val kspDir = File(dep.moduleDir, "build/generated/ksp/$modVar")
-                        if (kspDir.isDirectory) listOf("-x", "${dep.gradlePath}:ksp${capVar}Kotlin") else null
-                    }.flatten()
-                    val depFlags = listOf("--console=plain", "-p", projectRoot.absolutePath) +
-                        activeGradleConfig.buildJvmAndExtraFlags() + depKspFlags
-                    val depResult = executeGradleCompile(gradlew, depTasks, depFlags, depChanges)
-                    if (depResult.isSuccess) {
-                        val depCollected = when (val depRes = collectModifiedClasses(depChanges)) {
-                            is ClassCollectionResult.Incompatible -> {
-                                return CompilationOutcome.StructuralIncompatible(depRes.reason)
-                            }
-                            is ClassCollectionResult.Collected -> depRes.entries
-                        }
-                        for (depEntry in depCollected) {
-                            combinedClasses[depEntry.className] = depEntry
-                        }
-                    }
+                is ClassCollectionResult.Collected -> {
+                    extraDiff = System.currentTimeMillis() - d0
+                    depRes.entries.forEach { combinedClasses[it.className] = it }
                 }
             }
         }
+        return DependentCompileStats(dependentsCompileMs = depCompileMs, extraDiffMs = extraDiff)
+    }
 
-        val modifiedClassFiles = combinedClasses.values.toList()
-        if (modifiedClassFiles.isEmpty()) {
-            return CompilationOutcome.Success(emptyList(), null)
+    private fun getOrLoadModuleClassBytesForScan(module: GradleModule): Map<String, ByteArray> {
+        classBytesByModule[module.gradlePath]?.takeIf { it.isNotEmpty() }?.let { return it }
+        val files = scanModuleClassFiles(module)
+        if (files.isEmpty()) return emptyMap()
+        val loaded = LinkedHashMap<String, ByteArray>(files.size)
+        for ((clsName, file) in files) {
+            runCatching { file.readBytes() }.getOrNull()?.let { loaded[clsName] = it }
         }
-
-        return packageDexPayloads(modifiedClassFiles, stagingDir)
+        return loaded
     }
 
     private fun executeGradleCompile(
@@ -988,9 +1368,13 @@ class IncrementalDexCompiler(
             ClassBytecodeAnalyzer.ComposeRememberDiff()
         }
         val staticDiff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(hiltPrevBytes, hiltCurrentBytes)
-        val knownStubs = cumulativeStubsByModule[modulePath]?.get(className)
-        val preMergedBytes = if (knownStubs != null) {
-            AdditiveClassMerger.mergeWithKnownStubs(staticDiff.patchedClassBytes, knownStubs)
+        val preD8Baseline = resolvePreD8BaselineMembers(modulePath, className, hiltPrevBytes)
+        val preMergedBytes = if (preD8Baseline != null) {
+            val merged = AdditiveClassMerger.mergeWithKnownStubs(staticDiff.patchedClassBytes, preD8Baseline)
+            if (!merged.contentEquals(staticDiff.patchedClassBytes)) {
+                recordCumulativeStubs(modulePath, className, preD8Baseline)
+            }
+            merged
         } else {
             staticDiff.patchedClassBytes
         }
@@ -1016,6 +1400,26 @@ class IncrementalDexCompiler(
             invalidateAllClassScopes = if (hiltPrevBytes == null) false else rememberDiff.invalidateAllClassScopes,
             staticFieldUpdates = combinedStaticUpdates
         )
+    }
+
+    private fun resolvePreD8BaselineMembers(
+        modulePath: String,
+        className: String,
+        previousClassBytes: ByteArray?
+    ): AdditiveClassMerger.DexClassMembers? {
+        var combined: AdditiveClassMerger.DexClassMembers? = cumulativeStubsByModule[modulePath]?.get(className)
+        previousClassBytes?.let(AdditiveClassMerger::extractClassMembers)?.let { parsed ->
+            combined = if (combined == null) parsed else mergeDexMembers(combined!!, parsed)
+        }
+        dexBytesByModule[modulePath]?.get(className)?.let { bytes ->
+            AdditiveClassMerger.parseDexMembers(bytes, className)?.let { parsed ->
+                combined = if (combined == null) parsed else mergeDexMembers(combined!!, parsed)
+            }
+        }
+        resolveBaselineDexMembers(modulePath, className)?.let { parsed ->
+            combined = if (combined == null) parsed else mergeDexMembers(combined!!, parsed)
+        }
+        return combined
     }
 
     private fun resolveBaselineDexMembers(
@@ -1091,10 +1495,16 @@ class IncrementalDexCompiler(
         val baseFlags = d8BaseFlags(d8)
         val generation = ++reloadGeneration
         val token = ((System.nanoTime() ushr TOKEN_SHIFT_BITS) xor generation.toLong()) and POSITIVE_LONG_MASK
-        val base36 = token.toString(BASE36_RADIX).uppercase(Locale.US).padStart(MARKER_TOKEN_LENGTH, '0')
-            .takeLast(MARKER_TOKEN_LENGTH)
-        val syntheticMarker = "\$\$ExternalSynthetic${base36}_"
-        val backportMarker = "\$\$ExternalSyntheticBp${base36}_"
+        val lambdaToken = token.toString(BASE36_RADIX).uppercase(Locale.US)
+            .padStart(LAMBDA_TOKEN_LENGTH, '0')
+            .takeLast(LAMBDA_TOKEN_LENGTH)
+        val backportToken = token.toString(BASE36_RADIX).uppercase(Locale.US)
+            .padStart(BACKPORT_TOKEN_LENGTH, '0')
+            .takeLast(BACKPORT_TOKEN_LENGTH)
+        // Preserve exact "$$ExternalSyntheticLam" / "$$ExternalSyntheticBac" prefixes so DEX string_ids
+        // lexicographical sort order is mathematically invariant (avoiding JVMTI_ERROR_60).
+        val syntheticMarker = "\$\$ExternalSyntheticLam$lambdaToken"
+        val backportMarker = "\$\$ExternalSyntheticBac$backportToken"
         val payloads = mutableListOf<ClassDexPayload>()
         val mergedInputsDir = File(stagingDir, "merged_inputs").apply { mkdirs() }
         val perClassOutDir = File(stagingDir, "per_class_out").apply { mkdirs() }
@@ -1114,7 +1524,12 @@ class IncrementalDexCompiler(
 
         val batchArgs = baseFlags + listOf("--file-per-class", "--output", perClassOutDir.absolutePath) +
             initialInputFiles.map { it.absolutePath }
+        val d8StartMs = System.currentTimeMillis()
         val batchRes = executeD8(d8, batchArgs)
+        verboseLogger?.log(
+            "D8 --file-per-class inputs=${initialInputFiles.size} ok=${batchRes.isSuccess} " +
+                "in ${System.currentTimeMillis() - d8StartMs}ms"
+        )
         if (batchRes.isFailure) {
             val firstClass = modifiedClasses.first().className
             return CompilationOutcome.Failure(
@@ -1123,7 +1538,7 @@ class IncrementalDexCompiler(
             )
         }
 
-        val (finalInputFiles, prevMembersByClass) = reconcileBatchWithPreviousDexIfNeeded(
+        val (_, prevMembersByClass) = reconcileBatchWithPreviousDexIfNeeded(
             entries = modifiedClasses,
             initialFiles = initialInputFiles,
             ctx = ctx
@@ -1134,6 +1549,7 @@ class IncrementalDexCompiler(
             .sortedBy { it.invariantSeparatorsPath }
             .toList()
 
+        var fallbackCombinedDex: File? = null
         val entryByClassName = modifiedClasses.associateBy { it.className }
         if (perClassDexFiles.isNotEmpty()) {
             for (dexFile in perClassDexFiles) {
@@ -1172,40 +1588,34 @@ class IncrementalDexCompiler(
             }
         } else {
             val fallbackDex = File(perClassOutDir, "classes.dex")
-            if (fallbackDex.exists()) {
-                val rewrittenFallback = transformDexBytesWithSyntheticMarker(
-                    fallbackDex.readBytes(),
-                    syntheticMarker,
-                    backportMarker
-                )
-                for (entry in modifiedClasses) {
-                    val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
-                    targetDex.writeBytes(rewrittenFallback)
-                    payloads.add(
-                        ClassDexPayload(
-                            className = entry.className,
-                            dexFile = targetDex,
-                            reinitClinit = entry.reinitClinit,
-                            resetScopeKeys = entry.resetScopeKeys,
-                            resetScope = entry.resetScope,
-                            changedScopeKeys = entry.changedScopeKeys,
-                            invalidateAllClassScopes = entry.invalidateAllClassScopes,
-                            staticFieldUpdates = entry.staticFieldUpdates
-                        )
-                    )
-                }
+            if (!fallbackDex.exists()) {
+                return CompilationOutcome.Failure(module = "d8", diagnostic = "d8 produced no dex output")
             }
+            val rewrittenFallback = transformDexBytesWithSyntheticMarker(
+                fallbackDex.readBytes(),
+                syntheticMarker,
+                backportMarker
+            )
+            for (entry in modifiedClasses) {
+                val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
+                targetDex.writeBytes(rewrittenFallback)
+                payloads.add(
+                    ClassDexPayload(
+                        className = entry.className,
+                        dexFile = targetDex,
+                        reinitClinit = entry.reinitClinit,
+                        resetScopeKeys = entry.resetScopeKeys,
+                        resetScope = entry.resetScope,
+                        changedScopeKeys = entry.changedScopeKeys,
+                        invalidateAllClassScopes = entry.invalidateAllClassScopes,
+                        staticFieldUpdates = entry.staticFieldUpdates
+                    )
+                )
+            }
+            val targetCombined = File(stagingDir, "new_classes.dex")
+            targetCombined.writeBytes(rewrittenFallback)
+            fallbackCombinedDex = targetCombined
         }
-
-        val combinedDex = buildCombinedDex(
-            ctx = ctx,
-            finalInputFiles = finalInputFiles,
-            payloads = payloads,
-            hasPerClassDexFiles = perClassDexFiles.isNotEmpty()
-        ) ?: return CompilationOutcome.Failure(
-            module = "d8",
-            diagnostic = "d8 combined dex failed"
-        )
 
         val orderedPayloads = payloads.sortedBy { payload ->
             if (payload.className.contains("ComposableSingletons\$") || payload.reinitClinit) 0 else 1
@@ -1213,45 +1623,8 @@ class IncrementalDexCompiler(
 
         return CompilationOutcome.Success(
             classPayloads = orderedPayloads,
-            combinedDexFile = combinedDex
+            combinedDexFile = fallbackCombinedDex
         )
-    }
-
-    private fun buildCombinedDex(
-        ctx: D8BatchContext,
-        finalInputFiles: List<File>,
-        payloads: List<ClassDexPayload>,
-        hasPerClassDexFiles: Boolean
-    ): File? {
-        if (payloads.size == 1 || (!hasPerClassDexFiles && payloads.isNotEmpty())) {
-            val target = File(ctx.stagingDir, "new_classes.dex")
-            payloads.first().dexFile.copyTo(target, overwrite = true)
-            return target
-        }
-
-        val combinedOutDir = File(ctx.stagingDir, "combined").apply { mkdirs() }
-        val combinedFile = File(combinedOutDir, "classes.dex")
-        if (hasPerClassDexFiles && payloads.isNotEmpty()) {
-            val minApi = (desugarD8Config?.minApi ?: DEFAULT_MIN_API).toString()
-            val dexMergeArgs = listOf("--min-api", minApi, "--output", combinedOutDir.absolutePath) +
-                payloads.map { it.dexFile.absolutePath }
-            if (executeD8(ctx.d8Path, dexMergeArgs).isSuccess && combinedFile.exists()) {
-                val target = File(ctx.stagingDir, "new_classes.dex")
-                combinedFile.copyTo(target, overwrite = true)
-                return target
-            }
-        }
-
-        val combinedArgs = ctx.baseFlags + listOf("--output", combinedOutDir.absolutePath) +
-            finalInputFiles.map { it.absolutePath }
-        val combinedRes = executeD8(ctx.d8Path, combinedArgs)
-        if (combinedRes.isFailure) return null
-
-        if (!combinedFile.exists()) return null
-        val target = File(ctx.stagingDir, "new_classes.dex")
-        combinedFile.copyTo(target, overwrite = true)
-        rewriteSyntheticLambdaMarker(target, ctx.syntheticMarker, ctx.backportMarker)
-        return target
     }
 
     private fun prepareInputClassFile(entry: ModifiedClassEntry, mergedInputsDir: File, index: Int): File {
@@ -1283,7 +1656,7 @@ class IncrementalDexCompiler(
                 continue
             }
 
-            val prevMembers = resolvePreviousDexMembers(entry, index, ctx) ?: continue
+            val prevMembers = resolvePreviousDexMembers(entry) ?: continue
             prevMembersByClass[entry.className] = prevMembers
             val currentDexBytes = mainDexFile.readBytes()
             val currMembers = AdditiveClassMerger.parseDexMembers(currentDexBytes, entry.className) ?: continue
@@ -1364,9 +1737,7 @@ class IncrementalDexCompiler(
     }
 
     private fun resolvePreviousDexMembers(
-        entry: ModifiedClassEntry,
-        index: Int,
-        ctx: D8BatchContext
+        entry: ModifiedClassEntry
     ): AdditiveClassMerger.DexClassMembers? {
         var combined: AdditiveClassMerger.DexClassMembers? =
             cumulativeStubsByModule[entry.modulePath]?.get(entry.className)
@@ -1393,25 +1764,12 @@ class IncrementalDexCompiler(
 
         if (combined != null) return combined
 
-        val prevClassBytes = entry.previousClassBytes ?: return null
-        val prevClassFile = File(ctx.mergedInputsDir, "prev_${index}_${entry.originalFile.name}")
-        prevClassFile.writeBytes(prevClassBytes)
-        val prevDexOutDir = File(ctx.mergedInputsDir, "prev_dex_$index").apply { mkdirs() }
-        val args = ctx.baseFlags + listOf(
-            "--file-per-class",
-            "--output",
-            prevDexOutDir.absolutePath,
-            prevClassFile.absolutePath
-        )
-        if (executeD8(ctx.d8Path, args).isFailure) return null
-        val generatedDex = File(prevDexOutDir, "${entry.className.replace('.', '/')}.dex")
-        val bytes = generatedDex.takeIf { it.exists() }?.readBytes() ?: return null
-        dexBytesByModule.getOrPut(entry.modulePath) { mutableMapOf() }[entry.className] = bytes
-        return AdditiveClassMerger.parseDexMembers(bytes, entry.className)
+        return entry.previousClassBytes?.let(AdditiveClassMerger::extractClassMembers)
     }
 
     private fun executeD8(d8Path: String, args: List<String>): Result<String> {
-        val inProcessResult = InProcessD8Runner.tryRunInProcess(d8Path, args)
+        val explicitJar = if (commandRunner is DefaultCommandRunner) resolvedAppD8?.d8Jar else null
+        val inProcessResult = InProcessD8Runner.tryRunInProcess(explicitJar, d8Path, args)
         if (inProcessResult != null) {
             return inProcessResult
         }
@@ -1419,13 +1777,20 @@ class IncrementalDexCompiler(
     }
 
     private fun d8BaseFlags(d8Path: String): List<String> {
-        val majorVersion = File(d8Path).parentFile?.name
+        val btMajor = File(d8Path).parentFile?.name
             ?.substringBefore('.')
             ?.toIntOrNull() ?: 0
+        val r8VerParts = resolvedAppD8?.d8Version?.split('.').orEmpty()
+        val r8Major = r8VerParts.getOrNull(0)?.toIntOrNull() ?: 0
+        val r8Minor = r8VerParts.getOrNull(1)?.toIntOrNull() ?: 0
+        val supportsVerboseSynthetics = btMajor >= MIN_VERBOSE_SYNTHETIC_D8_MAJOR ||
+            r8Major >= MIN_VERBOSE_R8_MAJOR_9 ||
+            (r8Major == MIN_VERBOSE_R8_MAJOR_8 && r8Minor >= MIN_VERBOSE_R8_MINOR_3)
+
         val desugar = desugarD8Config
-        val minApi = (desugar?.minApi ?: DEFAULT_MIN_API).toString()
-        val flags = mutableListOf("--min-api", minApi)
-        if (majorVersion >= MIN_VERBOSE_SYNTHETIC_D8_MAJOR) {
+        val effectiveMinApi = desugar?.minApi ?: resolvedAppD8?.apkMinApi ?: DEFAULT_MIN_API
+        val flags = mutableListOf("--min-api", effectiveMinApi.toString())
+        if (supportsVerboseSynthetics) {
             flags.add("--verbose-synthetic-names")
         }
         if (desugar != null) {
@@ -1438,15 +1803,17 @@ class IncrementalDexCompiler(
                 )
             )
         }
-        return flags
-    }
-
-    private fun rewriteSyntheticLambdaMarker(dexFile: File, newMarker: String, backportMarker: String) {
-        val raw = dexFile.readBytes()
-        val transformed = transformDexBytesWithSyntheticMarker(raw, newMarker, backportMarker)
-        if (transformed !== raw) {
-            dexFile.writeBytes(transformed)
+        if (effectiveMinApi < MIN_NO_CLASSPATH_API && commandRunner is DefaultCommandRunner) {
+            val appMod = knownModulesByPath.values.firstOrNull { it.type == ModuleType.ANDROID_APP }
+            val cpEntries = appMod?.let(::tryLoadCachedAppClasspath).orEmpty()
+            for (entry in cpEntries) {
+                if (File(entry).exists()) {
+                    flags.add("--classpath")
+                    flags.add(entry)
+                }
+            }
         }
+        return flags
     }
 
     private fun transformDexBytesWithSyntheticMarker(
@@ -1526,10 +1893,9 @@ class IncrementalDexCompiler(
         return variant
     }
 
-    private fun scanModuleClassFiles(module: GradleModule): Map<String, File> {
-        val moduleVariant = resolveModuleVariant(module)
+    private fun candidateClassDirs(module: GradleModule, moduleVariant: String): List<File> {
         val capVariant = moduleVariant.replaceFirstChar { it.uppercaseChar() }
-        val candidateDirs = listOf(
+        return listOf(
             File(
                 module.moduleDir,
                 "build/intermediates/built_in_kotlinc/$moduleVariant/compile${capVariant}Kotlin/classes"
@@ -1547,9 +1913,15 @@ class IncrementalDexCompiler(
             File(module.moduleDir, "build/classes/kotlin/main"),
             File(module.moduleDir, "build/classes/java/main")
         )
+    }
+
+    private fun scanModuleClassFiles(module: GradleModule): Map<String, File> {
+        val moduleVariant = resolveModuleVariant(module)
+        val patchDirs = sessionPatchDirsByModule[module.gradlePath].orEmpty().asReversed()
+        val searchDirs = patchDirs + candidateClassDirs(module, moduleVariant)
 
         val result = LinkedHashMap<String, File>()
-        for (root in candidateDirs) {
+        for (root in searchDirs) {
             if (!root.isDirectory) continue
             root.walkTopDown()
                 .filter { it.isFile && it.extension == "class" && !it.name.contains("module-info") }
@@ -1655,8 +2027,8 @@ private object InProcessD8Runner {
         return null
     }
 
-    fun tryRunInProcess(d8Path: String, args: List<String>): Result<String>? {
-        val jarFile = resolveD8Jar(d8Path) ?: return null
+    fun tryRunInProcess(explicitD8Jar: File?, d8Path: String, args: List<String>): Result<String>? {
+        val jarFile = explicitD8Jar?.takeIf { it.isFile } ?: resolveD8Jar(d8Path) ?: return null
         val errBytes = ByteArrayOutputStream()
         return synchronized(this) {
             val prevErr = System.err
@@ -1690,8 +2062,8 @@ private object InProcessD8Runner {
         }
     }
 
-    fun warmUpAsync(d8Path: String, baseFlags: List<String>) {
-        val jarFile = resolveD8Jar(d8Path) ?: return
+    fun warmUpAsync(explicitD8Jar: File?, d8Path: String, baseFlags: List<String>) {
+        val jarFile = explicitD8Jar?.takeIf { it.isFile } ?: resolveD8Jar(d8Path) ?: return
         val canonical = jarFile.canonicalPath
         if (!warmedJars.add(canonical)) return
 
@@ -1703,6 +2075,7 @@ private object InProcessD8Runner {
                     dummyClass.writeBytes(buildMinimalClassBytes())
                     val outDir = File(tempDir, "out").apply { mkdirs() }
                     tryRunInProcess(
+                        explicitD8Jar,
                         d8Path,
                         baseFlags + listOf("--output", outDir.absolutePath, dummyClass.absolutePath)
                     )

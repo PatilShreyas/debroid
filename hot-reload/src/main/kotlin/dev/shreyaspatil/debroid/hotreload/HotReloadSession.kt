@@ -16,7 +16,9 @@ data class HotReloadConfig(
     val once: Boolean = false,
     val allowFallback: Boolean = true,
     val javaHome: File? = null,
-    val gradleArgs: List<String> = emptyList()
+    val gradleArgs: List<String> = emptyList(),
+    val refresh: Boolean = false,
+    val verbose: Boolean = false
 ) {
     fun toGradleExecutionConfig(): GradleExecutionConfig = GradleExecutionConfig(
         javaHome = javaHome?.let(GradleJvmResolver::normalizeJdkHome),
@@ -31,7 +33,8 @@ class HotReloadSession(
     private val commandRunner: CommandRunner = DefaultCommandRunner(),
     private val layout: GradleProjectLayout = GradleProjectScanner.scan(
         startDir = config.projectDir,
-        gradleConfig = config.toGradleExecutionConfig()
+        gradleConfig = config.toGradleExecutionConfig(),
+        refresh = config.refresh
     ),
     private val tracker: SourceChangeTracker = SourceChangeTracker(layout).apply { initializeBaseline() },
     private val compiler: IncrementalDexCompiler = IncrementalDexCompiler(
@@ -51,7 +54,9 @@ class HotReloadSession(
             layout.resolvedGradleConfig
         )
     },
-    private val syncRegistryDir: File = HotReloadSyncCoordinator.defaultRegistryDir()
+    private val syncRegistryDir: File = HotReloadSyncCoordinator.defaultRegistryDir(),
+    private val startupTimings: StartupPhaseTimings? = null,
+    private val verboseLogger: HotReloadVerboseLogger? = null
 ) {
     private val isRunning = AtomicBoolean(true)
     private var lastReportedCrashBlock: String? = null
@@ -74,6 +79,63 @@ class HotReloadSession(
         private const val PID_CHECK_INTERVAL_MS = 1_000L
         private const val COMPOSE_ERROR_PREFIX = "Error was captured in composition"
         private val stackFrameRegex = Regex("""^at\s+([\w.$]+)\.[\w$<>]+\(([^():]+):(\d+)\)$""")
+
+        fun create(config: HotReloadConfig): HotReloadSession {
+            val logger = HotReloadVerboseLogger.createForSession(
+                appId = config.appId,
+                projectDir = config.projectDir,
+                verbose = config.verbose
+            )
+            val adbManager = AdbManager()
+            val runner = DefaultCommandRunner()
+
+            val scanStart = System.currentTimeMillis()
+            val fullLayout = GradleProjectScanner.scan(
+                startDir = config.projectDir,
+                gradleConfig = config.toGradleExecutionConfig(),
+                refresh = config.refresh
+            )
+            val resolvedVariant = fullLayout.resolveVariant(config.appId, config.variant)
+            val preliminaryCompiler = IncrementalDexCompiler(
+                projectRoot = fullLayout.rootDir,
+                variant = resolvedVariant,
+                commandRunner = runner,
+                gradleConfig = fullLayout.resolvedGradleConfig,
+                deviceApkFallbackProvider = { pullInstalledBaseApkFromDevice(adbManager, config.appId) },
+                verboseLogger = logger
+            )
+            val appModule = fullLayout.findAppModule(config.appId)
+            val cachedAppCp = appModule?.let(preliminaryCompiler::tryLoadCachedAppClasspath).orEmpty()
+            val reachableLayout = fullLayout.filterReachableForApp(config.appId, cachedAppCp)
+            val scanMs = System.currentTimeMillis() - scanStart
+            logger.log(
+                "layout scan: total=${fullLayout.modules.size} reachable=${reachableLayout.modules.size} " +
+                    "variant=$resolvedVariant in ${scanMs}ms"
+            )
+
+            val snapStart = System.currentTimeMillis()
+            val tracker = SourceChangeTracker(reachableLayout).apply { initializeBaseline() }
+            val snapshotMs = System.currentTimeMillis() - snapStart
+            logger.log(
+                "tracked ${tracker.trackedFileCount()} files across " +
+                    "${reachableLayout.modules.size} modules in ${snapshotMs}ms"
+            )
+
+            val warmStart = System.currentTimeMillis()
+            preliminaryCompiler.snapshotModuleClasses(reachableLayout.modules)
+            val warmupMs = System.currentTimeMillis() - warmStart
+
+            return HotReloadSession(
+                config = config,
+                adbManager = adbManager,
+                commandRunner = runner,
+                layout = reachableLayout,
+                tracker = tracker,
+                compiler = preliminaryCompiler,
+                startupTimings = StartupPhaseTimings(scanMs = scanMs, snapshotMs = snapshotMs, warmupMs = warmupMs),
+                verboseLogger = logger
+            )
+        }
         private val frameworkPrefixes = listOf(
             "androidx.",
             "android.",
@@ -228,7 +290,8 @@ class HotReloadSession(
                 appId = config.appId,
                 pid = initialPid,
                 moduleCount = layout.modules.size,
-                intervalMs = config.intervalMs
+                intervalMs = config.intervalMs,
+                startupTimings = startupTimings
             )
         )
 
@@ -409,7 +472,7 @@ class HotReloadSession(
         val startMs = System.currentTimeMillis()
         when (val outcome = compiler.reapplyFromApkBaseline(editedMap, stagingDir)) {
             is CompilationOutcome.Failure -> {
-                onEvent(HotReloadEvent.CompileError(outcome.module, outcome.diagnostic))
+                onEvent(HotReloadEvent.CompileError(outcome.module, outcome.diagnostic, outcome.compileMs))
             }
             is CompilationOutcome.StructuralIncompatible -> {
                 handleFallback(
@@ -427,7 +490,8 @@ class HotReloadSession(
                             redefinedCount = 0,
                             newClassesCount = 0,
                             uiRefresh = UiRefreshMode.NONE,
-                            durationMs = System.currentTimeMillis() - startMs
+                            durationMs = System.currentTimeMillis() - startMs,
+                            phaseTimings = ReloadPhaseTimings(diffMs = outcome.diffMs)
                         )
                     )
                     return
@@ -501,9 +565,21 @@ class HotReloadSession(
         onEvent(HotReloadEvent.Reloading(modules = modulePaths, files = fileNames))
 
         val startMs = System.currentTimeMillis()
-        when (val compileOutcome = compiler.compileAndDex(effectiveCodeChanges, stagingDir)) {
+        compiler.dependentReloadingListener = { depReloading -> onEvent(depReloading) }
+        val compileOutcome = try {
+            compiler.compileAndDex(effectiveCodeChanges, stagingDir)
+        } finally {
+            compiler.dependentReloadingListener = null
+        }
+        when (compileOutcome) {
             is CompilationOutcome.Failure -> {
-                onEvent(HotReloadEvent.CompileError(compileOutcome.module, compileOutcome.diagnostic))
+                onEvent(
+                    HotReloadEvent.CompileError(
+                        module = compileOutcome.module,
+                        diagnostic = compileOutcome.diagnostic,
+                        compileMs = compileOutcome.compileMs
+                    )
+                )
             }
             is CompilationOutcome.StructuralIncompatible -> {
                 handleFallback(
@@ -523,7 +599,12 @@ class HotReloadSession(
                             redefinedCount = 0,
                             newClassesCount = 0,
                             uiRefresh = UiRefreshMode.NONE,
-                            durationMs = System.currentTimeMillis() - startMs
+                            durationMs = System.currentTimeMillis() - startMs,
+                            phaseTimings = ReloadPhaseTimings(
+                                compileMs = compileOutcome.compileMs,
+                                dependentsMs = compileOutcome.dependentsMs,
+                                diffMs = compileOutcome.diffMs
+                            )
                         )
                     )
                     return
@@ -554,13 +635,26 @@ class HotReloadSession(
                     tracker.commitChanges(changes)
                     recordSessionModifiedFiles(changes)
                 }
+                val timings = ReloadPhaseTimings(
+                    compileMs = compileOutcome.compileMs,
+                    dependentsMs = compileOutcome.dependentsMs,
+                    diffMs = compileOutcome.diffMs,
+                    dexMs = compileOutcome.dexMs,
+                    pushMs = agentRes.pushMs,
+                    applyMs = agentRes.applyMs
+                )
+                verboseLogger?.log(
+                    "reload applied: mode=${agentRes.mode} classes=${agentRes.redefinedCount} " +
+                        "new=${agentRes.newClassesCount} duration=${durationMs}ms${timings.formatSuffix()}"
+                )
                 onEvent(
                     HotReloadEvent.Reloaded(
                         mode = agentRes.mode,
                         redefinedCount = agentRes.redefinedCount,
                         newClassesCount = agentRes.newClassesCount,
                         uiRefresh = agentRes.uiRefresh,
-                        durationMs = durationMs
+                        durationMs = durationMs,
+                        phaseTimings = timings
                     )
                 )
                 val runtimeError = agentRes.runtimeError ?: checkUncaughtProcessCrash(pid, fileNames.toSet())
@@ -754,6 +848,7 @@ class HotReloadSession(
 
         val startMs = System.currentTimeMillis()
         val installRes = fallbackInstaller(appModule)
+        val gradleInstallMs = System.currentTimeMillis() - startMs
         if (installRes.isFailure) {
             onEvent(
                 HotReloadEvent.Error(
@@ -775,6 +870,13 @@ class HotReloadSession(
         compiler.snapshotModuleClasses(layout.modules)
         tracker.commitChanges(changes)
         val durationMs = System.currentTimeMillis() - startMs
-        onEvent(HotReloadEvent.FallbackReinstall(reason = reason, files = files, durationMs = durationMs))
+        onEvent(
+            HotReloadEvent.FallbackReinstall(
+                reason = reason,
+                files = files,
+                durationMs = durationMs,
+                gradleInstallMs = gradleInstallMs
+            )
+        )
     }
 }

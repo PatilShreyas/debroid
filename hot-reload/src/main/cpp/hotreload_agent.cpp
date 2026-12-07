@@ -2132,6 +2132,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
         std::string dex_path;
     };
     std::vector<LoadedClassEntry> loaded_classes;
+    std::vector<std::string> new_dex_paths;
     int new_classes_count = 0;
 
     for (const auto& payload : class_payloads) {
@@ -2154,22 +2155,35 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
             loaded_classes.push_back({loaded_cls, payload.binary_name, payload.dex_path});
         } else {
             new_classes_count++;
+            if (!contains_str(new_dex_paths, payload.dex_path)) {
+                new_dex_paths.push_back(payload.dex_path);
+            }
         }
     }
 
-    // Add new classes dex to BaseDexClassLoader
-    if (!combined_dex_path.empty() && class_loader && (new_classes_count > 0 || loaded_classes.empty())) {
+    // Add new classes dex path(s) to BaseDexClassLoader (supports per-class dex list or combined_dex)
+    std::string dex_paths_to_add;
+    if (!new_dex_paths.empty()) {
+        for (size_t i = 0; i < new_dex_paths.size(); i++) {
+            if (i > 0) dex_paths_to_add += ":";
+            dex_paths_to_add += new_dex_paths[i];
+        }
+    } else if (!combined_dex_path.empty() && (new_classes_count > 0 || loaded_classes.empty())) {
+        dex_paths_to_add = combined_dex_path;
+    }
+
+    if (!dex_paths_to_add.empty() && class_loader) {
         jclass base_dex_cl_cls = env->FindClass("dalvik/system/BaseDexClassLoader");
         if (base_dex_cl_cls) {
             jmethodID add_dex_path_mid = env->GetMethodID(base_dex_cl_cls, "addDexPath", "(Ljava/lang/String;)V");
             if (add_dex_path_mid) {
-                jstring jdex = env->NewStringUTF(combined_dex_path.c_str());
+                jstring jdex = env->NewStringUTF(dex_paths_to_add.c_str());
                 env->CallVoidMethod(class_loader, add_dex_path_mid, jdex);
                 if (env->ExceptionCheck()) {
                     LOGE("addDexPath threw exception");
                     env->ExceptionClear();
                 } else {
-                    LOGI("addDexPath successfully called for: %s", combined_dex_path.c_str());
+                    LOGI("addDexPath successfully called for %zu new dex file(s)", new_dex_paths.empty() ? 1 : new_dex_paths.size());
                 }
                 env->DeleteLocalRef(jdex);
             }
