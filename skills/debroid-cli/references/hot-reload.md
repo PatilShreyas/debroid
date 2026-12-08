@@ -6,7 +6,8 @@ Universal operational playbook for AI agents iterating on Android Kotlin/Java lo
 
 ## 0. Quickstart (Happy Path)
 
-If your harness does **not** stream background stdout live (true for most CLI/IDE agents), use this exact 4-step loop:
+- **If your agent has a native live-streaming monitor** (e.g., Claude Code's `Monitor` tool): run `debroid hot-reload <app_id> -d <project_dir>` directly in that monitor, wait for `[WATCHING]`, and just save edits—events stream automatically (**skip `--once`**).
+- **For all other agents** (non-streaming background jobs or synchronous shells): use this exact 4-step loop:
 
 ```bash
 # 1. Confirm single target device & discover running <app_id>
@@ -26,7 +27,7 @@ debroid hot-reload <app_id> -d <project_dir> --once
 kill "$(cat "${TMPDIR:-/tmp}/debroid-hr.pid")" 2>/dev/null || true
 ```
 
-*(If your harness supports live streaming background monitors, use **Pattern A** in Section 3 instead of `--once`.)*
+*(See **Step 1** below for harness-specific best practices for Claude Code, Antigravity, Codex, Cursor, OpenCode, Grok Build, and others.)*
 
 ---
 
@@ -77,13 +78,18 @@ debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [
    - If the app is not installed yet, OR `git status` shows uncommitted code/resource edits from *before* your session that are not installed on device, install and launch it once first (`./gradlew :<app-module>:install<Variant>`).
    - If installed but not running, launch it: `adb shell am start -n <app_id>/<MainActivity>`.
 
-### Step 1: Start One Persistent Watcher (Pick Your Harness Pattern)
+### Step 1: Start One Persistent Watcher (Use Your Harness's Native Primitive)
 
-| Harness Capability | Pattern to Use |
-| :--- | :--- |
-| **Pattern A — Live Streaming Background Monitor** *(e.g., Claude Code `Monitor` or streaming background shell)* | Start `debroid hot-reload <app_id> -d <project_dir>` in the background and read its live stdout stream. Wait for `[WATCHING]`. **Do not run `--once`**—saving files automatically streams `[RELOADING]` $\rightarrow$ terminal line. |
-| **Pattern B — Non-Streaming Background Job Tool** *(e.g., OpenCode `shell(background=true)`)* | 1. Launch `debroid hot-reload <app_id> -d <project_dir> > "${TMPDIR:-/tmp}/debroid-hr.log" 2>&1` in the background.<br>2. Wait until `[WATCHING]` (or `[ERROR]`) appears in the log (up to ~15s on large uncached projects; <1s when cached).<br>3. After each edit batch, run `debroid hot-reload <app_id> -d <project_dir> --once` in the foreground—it blocks for the exact reload duration with zero `sleep` guessing. |
-| **Pattern C — Synchronous Single-Command Shell Only** *(any IDE/CLI agent without a background-job tool)* | Detach cleanly with `nohup debroid hot-reload <app_id> -d <project_dir> > "${TMPDIR:-/tmp}/debroid-hr.log" 2>&1 < /dev/null & echo $! > "${TMPDIR:-/tmp}/debroid-hr.pid"`. Wait for `[WATCHING]` using the loop in Section 0, then use `debroid hot-reload <app_id> -d <project_dir> --once` after every edit batch. |
+Prefer your harness's native live-monitoring or background-terminal tool when available:
+
+| Agent / Harness | Native Feature to Use | Exact Workflow |
+| :--- | :--- | :--- |
+| **Claude Code** | `Monitor` tool *(preferred)* or `Bash(run_in_background=true)` | Run `debroid hot-reload <app_id> -d <project_dir>` inside `Monitor`. Every `[STATUS]` line streams directly as an event—wait for `[WATCHING]`, then edit files normally (**do not call `--once`**). Stop the monitor at task end. |
+| **Antigravity (`agy`)** | Async background command (`run_command` + `command_status`) | Start `debroid hot-reload <app_id> -d <project_dir>` in an async background command. Confirm `[WATCHING]` via `command_status`; after each edit batch either read the new status line from `command_status` or run `debroid hot-reload <app_id> -d <project_dir> --once` as an exact sync barrier. |
+| **Codex** | Persistent PTY session (`exec_command` + `write_stdin`) | Start `debroid hot-reload <app_id> -d <project_dir>` in a persistent PTY session and keep its `session_id`. Wait for `[WATCHING]`; after edits, read the live PTY stream or run `--once` in a foreground command. Send Ctrl-C (`\u0003`) to the PTY session when finished. |
+| **Cursor / Windsurf / Cline / Roo** | Background terminal (`is_background=true` / IDE terminal) | Start `debroid hot-reload <app_id> -d <project_dir> > "${TMPDIR:-/tmp}/debroid-hr.log" 2>&1` in a background terminal. Confirm `[WATCHING]` in the log, then run `debroid hot-reload <app_id> -d <project_dir> --once` in the foreground after each edit batch for an exact zero-polling barrier. |
+| **OpenCode** | `shell(background=true)` *(notifies on exit)* | Start `debroid hot-reload <app_id> -d <project_dir> > "${TMPDIR:-/tmp}/debroid-hr.log" 2>&1` with `background=true`. Wait for `[WATCHING]` in the log, then run `debroid hot-reload <app_id> -d <project_dir> --once` in the foreground after each edit batch. |
+| **Grok Build / Copilot CLI / Aider / Generic Shell** | Live stream tool if present, else POSIX `nohup` detach | If your harness has a streaming background monitor, use the Claude Code workflow above. Otherwise use the **Section 0 `nohup ... < /dev/null &` + PID file + `--once`** workflow—it works in any POSIX shell without blocking. |
 
 > ⚠️ **Wait for `[WATCHING]` before editing any files:**
 > ```text
@@ -206,6 +212,6 @@ Check these in order—do not blindly re-edit:
 | Run `javap`, `dexdump`, or inspect `.class`/`.dex`/`build/` artifacts to debug hot reload. | Read `[STATUS]` lines, `~/.debroid/hotreload/verbose-*.log`, and `adb logcat -d -s debroid-hotreload:I`. |
 | Modify `build.gradle(.kts)`, compiler flags, or plugins to work around hot-reload behavior. | Pass `--java-home`, `--gradle-args`, or `--refresh` to `debroid hot-reload`. |
 | Restart `debroid hot-reload` on `[COMPILE_ERROR]`, `[RUNTIME_ERROR]`, or app crash/restart. | Fix the code (and relaunch app if `crashed`); the active watcher stays warm and auto-reapplies edits. |
-| Poll with `sleep N && cat hotreload.log` loops after saving files. | Run `debroid hot-reload <app_id> -d <project_dir> --once` for an exact synchronous barrier (or monitor live stdout in Pattern A). |
+| Poll with `sleep N && cat hotreload.log` loops after saving files. | Use your harness's native live stream (e.g. Claude `Monitor`, Codex PTY, Antigravity `command_status`) OR run `debroid hot-reload <app_id> -d <project_dir> --once` as an exact synchronous barrier. |
 | Keep a suspended JDWP breakpoint (`debroid attach --suspend` / paused `BREAKPOINT_HIT`) active while hot-reloading. | Resume (`debroid resume <session_id>`) or detach (`debroid detach <session_id>`) before saving—JVMTI `attach-agent` needs an unpaused main thread. |
 | Edit app code when seeing `[ERROR] code=DEX_FAILED` or `DIFF_FAILED`. | Recognize it as a Debroid tool failure (not a user code bug); check `verbose-*.log`, retry with `--refresh` if needed, and offer to report the Debroid issue at task end. |
