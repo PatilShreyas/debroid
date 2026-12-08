@@ -532,8 +532,12 @@ class HotReloadSession(
         onEvent: (HotReloadEvent) -> Unit
     ) {
         if (changes.resourceFiles.isNotEmpty()) {
+            val hasBuildConfigEdit = changes.resourceFiles.any(SourceChangeTracker::isBuildConfigurationFile)
+            if (hasBuildConfigEdit) {
+                GradleProjectScanner.invalidateCachedProjectState(layout.rootDir, layout.resolvedGradleConfig)
+            }
             handleFallback(
-                reason = "RESOURCE_CHANGE",
+                reason = if (hasBuildConfigEdit) "BUILD_CONFIG_CHANGE" else "RESOURCE_CHANGE",
                 files = changes.resourceFiles.map { it.name },
                 changes = changes,
                 onEvent = onEvent

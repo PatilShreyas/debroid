@@ -1,7 +1,6 @@
 package dev.shreyaspatil.debroid.hotreload
 
 import dev.shreyaspatil.debroid.adb.CommandRunner
-import dev.shreyaspatil.debroid.adb.DefaultCommandRunner
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
@@ -145,7 +144,8 @@ internal object KotlinCompileArgsRecorder {
                 taskName = taskName,
                 gradleBin = gradleBin,
                 gradleConfig = gradleConfig,
-                commandRunner = commandRunner
+                commandRunner = commandRunner,
+                logger = logger
             ) ?: return null
 
             val rawArgsLine = extractLoggedArgsForTask(output, module, taskName) ?: run {
@@ -181,7 +181,8 @@ internal object KotlinCompileArgsRecorder {
         taskName: String,
         gradleBin: String,
         gradleConfig: GradleExecutionConfig,
-        commandRunner: CommandRunner
+        commandRunner: CommandRunner,
+        logger: HotReloadVerboseLogger? = null
     ): String? {
         val prefix = if (module.gradlePath == ":") "" else module.gradlePath
         val fullTask = "$prefix:$taskName"
@@ -191,33 +192,37 @@ internal object KotlinCompileArgsRecorder {
         } else {
             emptyList()
         }
-        val flags = listOf("--rerun", LOG_LEVEL_PROP, "--console=plain", "-p", projectRoot.absolutePath) +
+        val flags = listOf(LOG_LEVEL_PROP, "--console=plain", "-p", projectRoot.absolutePath) +
             gradleConfig.buildJvmAndExtraFlags() + kspSkip
 
-        val primaryRes = executeGradle(projectRoot, gradleBin, listOf(fullTask), flags, gradleConfig, commandRunner)
+        val primaryRes = executeGradleRecord(gradleBin, fullTask, flags, gradleConfig, commandRunner)
         if (primaryRes.isSuccess) return primaryRes.getOrNull()
 
-        val ibRoot = module.includedBuildRoot ?: return null
+        val ibRoot = module.includedBuildRoot ?: run {
+            logger?.log("record task $fullTask failed: ${primaryRes.exceptionOrNull()?.message?.take(200)}")
+            return null
+        }
         val localPrefix = if (module.localGradlePath == ":") "" else module.localGradlePath
         val localTask = "$localPrefix:$taskName"
-        val localFlags = listOf("--rerun", LOG_LEVEL_PROP, "--console=plain", "-p", ibRoot.absolutePath) +
+        val localFlags = listOf(LOG_LEVEL_PROP, "--console=plain", "-p", ibRoot.absolutePath) +
             gradleConfig.buildJvmAndExtraFlags()
-        return executeGradle(ibRoot, gradleBin, listOf(localTask), localFlags, gradleConfig, commandRunner).getOrNull()
+        val fallbackRes = executeGradleRecord(gradleBin, localTask, localFlags, gradleConfig, commandRunner)
+        if (fallbackRes.isFailure) {
+            logger?.log("record fallback $localTask failed: ${fallbackRes.exceptionOrNull()?.message?.take(200)}")
+        }
+        return fallbackRes.getOrNull()
     }
 
-    private fun executeGradle(
-        targetRoot: File,
+    private fun executeGradleRecord(
         gradleBin: String,
-        tasks: List<String>,
+        taskWithPath: String,
         flags: List<String>,
         gradleConfig: GradleExecutionConfig,
         commandRunner: CommandRunner
     ): Result<String> {
-        if (commandRunner is DefaultCommandRunner) {
-            InProcessGradleRunner.tryRunTasks(targetRoot, tasks, flags, gradleConfig.javaHome)?.let { return it }
-        }
         val env = gradleConfig.buildEnvironment()
-        val cmd = listOf(gradleBin) + tasks + flags
+        // `--rerun` is a task-level option in Gradle and must immediately follow the task path.
+        val cmd = listOf(gradleBin, taskWithPath, "--rerun") + flags
         return if (env.isEmpty()) {
             commandRunner.runCommand(cmd, RECORD_TIMEOUT_SECONDS)
         } else {

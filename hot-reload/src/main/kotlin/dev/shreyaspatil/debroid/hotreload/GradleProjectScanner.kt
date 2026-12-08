@@ -327,6 +327,9 @@ object GradleProjectScanner {
         """\bprojects\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)"""
     )
 
+    private val declaredGroupRegex = Regex("""\bgroup\s*=\s*["']([^"']+)["']""")
+    private val propGroupRegex = Regex("""^\s*GROUP\s*=\s*(\S+)\s*$""", RegexOption.MULTILINE)
+
     private val androidAppSignatures = listOf(
         "com.android.application",
         "android.application",
@@ -378,8 +381,7 @@ object GradleProjectScanner {
             )
         }
         if (refresh) {
-            GradleLayoutDiskCache.invalidate(rootDir, effectiveConfig)
-            KotlinCompileArgsRecorder.clearProjectCache(rootDir)
+            invalidateCachedProjectState(rootDir, effectiveConfig)
         }
         val gradleWrapper = findGradleWrapper(rootDir)
         val useDiskCache = !refresh && commandRunner == null && gradleWrapper != null
@@ -416,6 +418,11 @@ object GradleProjectScanner {
             GradleLayoutDiskCache.save(layout)
         }
         return layout
+    }
+
+    internal fun invalidateCachedProjectState(rootDir: File, config: GradleExecutionConfig) {
+        GradleLayoutDiskCache.invalidate(rootDir, config)
+        KotlinCompileArgsRecorder.clearProjectCache(rootDir)
     }
 
     private data class GradleQueryOutcome(
@@ -497,8 +504,14 @@ object GradleProjectScanner {
                 add(initScript.absolutePath)
                 add("-q")
                 add("--console=plain")
-                if (!isolatedProjects && "--configure-on-demand" !in gradleConfig.extraGradleArgs) {
-                    add("--configure-on-demand")
+                add("-Pdebroid.scan.nonce=${System.nanoTime()}")
+                if (!isolatedProjects) {
+                    if ("--no-configuration-cache" !in gradleConfig.extraGradleArgs) {
+                        add("--no-configuration-cache")
+                    }
+                    if ("--configure-on-demand" !in gradleConfig.extraGradleArgs) {
+                        add("--configure-on-demand")
+                    }
                 }
                 add("-p")
                 add(rootDir.absolutePath)
@@ -529,6 +542,7 @@ object GradleProjectScanner {
 
     private fun buildGradleInitScript(): String = """
         gradle.settingsEvaluated { s ->
+            try { s.providers.gradleProperty("debroid.scan.nonce").orNull } catch (Throwable ignored) {}
             def isInc = (s.gradle.parent != null)
             def ibRootPath = isInc ? s.rootDir.canonicalPath : ""
             def prefix = isInc ? (":" + s.rootProject.name) : ""
@@ -864,6 +878,7 @@ object GradleProjectScanner {
         val normalizedKeyToPath = modules.associate { mod ->
             normalizeProjectKey(mod.gradlePath) to mod.gradlePath
         }
+        val mavenCoordToPath = buildIncludedMavenCoordinatesMap(modules)
 
         return modules.map { mod ->
             val scriptText = findBuildScript(mod.moduleDir)?.readText().orEmpty()
@@ -900,8 +915,52 @@ object GradleProjectScanner {
                 }
             }
 
+            for ((coord, targetPath) in mavenCoordToPath) {
+                if (targetPath != mod.gradlePath && referencesMavenCoordinate(scriptText, coord)) {
+                    parsedDeps.add(targetPath)
+                }
+            }
+
             mod.copy(dependencies = parsedDeps)
         }
+    }
+
+    private fun referencesMavenCoordinate(scriptText: String, coord: String): Boolean {
+        val tokens = listOf("\"$coord\"", "'$coord'", "\"$coord:", "'$coord:")
+        return tokens.any(scriptText::contains)
+    }
+
+    private fun buildIncludedMavenCoordinatesMap(modules: List<GradleModule>): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        for (mod in modules) {
+            val artifact = mod.localGradlePath.substringAfterLast(':').ifEmpty { mod.moduleDir.name }
+            if (artifact.isBlank()) continue
+            val group = extractModuleGroup(mod) ?: continue
+            map["$group:$artifact"] = mod.gradlePath
+        }
+        return map
+    }
+
+    private fun extractModuleGroup(mod: GradleModule): String? {
+        val candidates = buildList {
+            findBuildScript(mod.moduleDir)?.let(::add)
+            File(mod.moduleDir, "gradle.properties").takeIf { it.isFile }?.let(::add)
+            mod.includedBuildRoot?.let { incRoot ->
+                findBuildScript(incRoot)?.let(::add)
+                File(incRoot, "gradle.properties").takeIf { it.isFile }?.let(::add)
+            }
+        }
+        for (file in candidates) {
+            val text = runCatching { file.readText() }.getOrDefault("")
+            if (file.name.endsWith(".properties")) {
+                propGroupRegex.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            } else {
+                declaredGroupRegex.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    return it
+                }
+            }
+        }
+        return null
     }
 
     private fun normalizeProjectKey(pathOrAccessor: String): String {

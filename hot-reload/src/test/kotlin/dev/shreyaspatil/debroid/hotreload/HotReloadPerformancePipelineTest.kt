@@ -52,6 +52,7 @@ class HotReloadPerformancePipelineTest {
 
         val runner = object : CommandRunner {
             override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
+                assertTrue(command.size >= 3 && command[2] == "--rerun")
                 // Simulate Gradle --rerun overwriting StoreScreenKt.class and adding ExtraNew.class
                 existingClassFile.writeBytes(byteArrayOf(9, 9, 9))
                 File(classesDir, "com/example/ExtraNew.class").writeBytes(byteArrayOf(7, 7))
@@ -323,6 +324,61 @@ class HotReloadPerformancePipelineTest {
             for (i in sortedBefore.indices) {
                 assertEquals(sortedBefore[i].length, transformed[i].length)
             }
+        }
+    }
+
+    @Test
+    fun `composite includeBuild Maven coordinates and mid-session build config edits are tracked`() {
+        val root = File(tempDir, "composite-track").apply { mkdirs() }
+        File(root, "settings.gradle.kts").writeText(
+            """
+            include(":app")
+            includeBuild("feature-catalog") { name = "catalog-ui" }
+            includeBuild("core-domain")
+            """.trimIndent()
+        )
+        val versionsToml = File(root, "gradle/libs.versions.toml").apply {
+            parentFile.mkdirs()
+            writeText("[versions]\nkotlin = \"2.3.20\"\n")
+        }
+        val appDir = File(root, "app").apply { mkdirs() }
+        File(appDir, "build.gradle.kts").writeText(
+            """
+            plugins { id("com.android.application") }
+            android { defaultConfig { applicationId = "com.example.composite" } }
+            dependencies { implementation("com.example.feature:catalog") }
+            """.trimIndent()
+        )
+        val catRoot = File(root, "feature-catalog").apply { mkdirs() }
+        File(catRoot, "settings.gradle.kts").writeText("include(\":catalog\")")
+        val catDir = File(catRoot, "catalog").apply { mkdirs() }
+        File(catDir, "build.gradle.kts").writeText(
+            """
+            plugins { id("com.android.library") }
+            group = "com.example.feature"
+            dependencies { implementation("com.example.core:pricing") }
+            """.trimIndent()
+        )
+        val coreRoot = File(root, "core-domain").apply { mkdirs() }
+        File(coreRoot, "settings.gradle.kts").writeText("include(\":pricing\", \":unused\")")
+        val pricingDir = File(coreRoot, "pricing").apply { mkdirs() }
+        File(pricingDir, "build.gradle.kts").writeText("plugins { kotlin(\"jvm\") }\ngroup = \"com.example.core\"")
+        val unusedDir = File(coreRoot, "unused").apply { mkdirs() }
+        File(unusedDir, "build.gradle.kts").writeText("plugins { kotlin(\"jvm\") }\ngroup = \"com.example.core\"")
+
+        val fullLayout = GradleProjectScanner.scan(root)
+        val reachable = fullLayout.filterReachableForApp("com.example.composite")
+        assertEquals(
+            setOf(":app", ":catalog-ui:catalog", ":core-domain:pricing"),
+            reachable.modules.map { it.gradlePath }.toSet()
+        )
+
+        SourceChangeTracker(reachable).use { tracker ->
+            tracker.initializeBaseline()
+            versionsToml.writeText("[versions]\nkotlin = \"2.3.21\"\n")
+            versionsToml.setLastModified(versionsToml.lastModified() + 5_000L)
+            val detected = tracker.pollChanges()
+            assertTrue(detected.resourceFiles.any { SourceChangeTracker.isBuildConfigurationFile(it) })
         }
     }
 

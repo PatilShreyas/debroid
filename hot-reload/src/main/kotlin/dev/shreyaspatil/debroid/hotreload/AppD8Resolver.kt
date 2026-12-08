@@ -79,10 +79,12 @@ internal object AppD8Resolver {
             val variant = resolveVariant(app)
             val dexRoot = File(app.moduleDir, "build/intermediates/dex/$variant")
             if (dexRoot.isDirectory) {
-                val firstDex = dexRoot.walkTopDown().firstOrNull { it.isFile && it.extension == "dex" }
-                if (firstDex != null) {
-                    parseD8MarkerFromDexBytes(runCatching { firstDex.readBytes() }.getOrNull())?.let { return it }
-                }
+                dexRoot.walkTopDown()
+                    .filter { it.isFile && it.extension == "dex" }
+                    .firstNotNullOfOrNull { dex ->
+                        parseD8MarkerFromDexBytes(runCatching { dex.readBytes() }.getOrNull())
+                    }
+                    ?.let { return it }
             }
             val apkRoots = listOf(
                 File(app.moduleDir, "build/outputs/apk"),

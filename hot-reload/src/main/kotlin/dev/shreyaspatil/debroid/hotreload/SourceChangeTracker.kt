@@ -60,6 +60,19 @@ class SourceChangeTracker(
             val clazz = Class.forName("com.sun.nio.file.SensitivityWatchEventModifier")
             clazz.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "HIGH" } as? WatchEvent.Modifier
         }.getOrNull()
+
+        private val trackedBuildConfigFileNames = setOf(
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "gradle.properties"
+        )
+
+        fun isBuildConfigurationFile(file: File): Boolean {
+            val name = file.name
+            return name in trackedBuildConfigFileNames || name.endsWith(".versions.toml")
+        }
     }
 
     fun initializeBaseline() {
@@ -482,6 +495,38 @@ class SourceChangeTracker(
                     results.add(module to canonical)
                 }
         }
+
+        val fallbackOwnerModule = layout.modules.firstOrNull { it.type == ModuleType.ANDROID_APP }
+            ?: layout.modules.firstOrNull()
+        if (fallbackOwnerModule != null) {
+            val seenBuildFiles = HashSet<File>()
+            fun addBuildConfigIfPresent(owner: GradleModule, candidate: File) {
+                if (!candidate.isFile) return
+                val canonical = canonicalFile(candidate)
+                if (seenBuildFiles.add(canonical)) {
+                    results.add(owner to canonical)
+                }
+            }
+            for (name in trackedBuildConfigFileNames) {
+                addBuildConfigIfPresent(fallbackOwnerModule, File(layout.rootDir, name))
+            }
+            File(layout.rootDir, "gradle").listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".versions.toml") }
+                ?.forEach { addBuildConfigIfPresent(fallbackOwnerModule, it) }
+
+            for (module in layout.modules) {
+                addBuildConfigIfPresent(module, File(module.moduleDir, "build.gradle"))
+                addBuildConfigIfPresent(module, File(module.moduleDir, "build.gradle.kts"))
+                module.includedBuildRoot?.let { incRoot ->
+                    for (name in trackedBuildConfigFileNames) {
+                        addBuildConfigIfPresent(module, File(incRoot, name))
+                    }
+                    File(incRoot, "gradle").listFiles()
+                        ?.filter { it.isFile && it.name.endsWith(".versions.toml") }
+                        ?.forEach { addBuildConfigIfPresent(module, it) }
+                }
+            }
+        }
         return results
     }
 
@@ -513,6 +558,7 @@ class SourceChangeTracker(
     }
 
     private fun isResourceOrManifestFile(file: File): Boolean {
+        if (isBuildConfigurationFile(file)) return true
         if (file.name == "AndroidManifest.xml") return true
         if (file.extension.lowercase(Locale.US) != "xml") return false
         val path = file.invariantSeparatorsPath
