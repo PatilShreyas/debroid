@@ -1,17 +1,17 @@
 ---
 name: Debroid CLI Debugger
-description: "Headless Android live hot-reload (debroid hot-reload) and JDWP runtime debugger. ACTIVATE this skill whenever iterating on Android Kotlin/Java features, Jetpack Compose UI, or ViewModels on a running device/emulator, OR whenever asked to debug an Android app, set breakpoints/watchpoints, inspect live variables or Compose state, evaluate expressions, or diagnose runtime crashes."
+description: "Headless Android live hot-reload (`debroid hot-reload`) and JDWP runtime debugger (`debroid attach`/`launch`/`break`/`inspect`/`eval`). ACTIVATE whenever iterating on Android Kotlin/Java code, Jetpack Compose UI, or ViewModels on a running device/emulator, OR whenever debugging runtime behavior, setting breakpoints/watchpoints, inspecting live state, evaluating expressions, or diagnosing crashes."
 ---
 
 # Debroid CLI Skill
 
-This skill provides instructions for AI agents to use `debroid` for **sub-second Android code & Jetpack Compose hot-reloading** and **headless JDWP debugging**. **Follow these instructions strictly to avoid wasted turns and context bloat.**
+This skill guides AI agents using `debroid` for **fast Android code & Jetpack Compose hot-reloading** (`debroid hot-reload`) and **headless JDWP debugging** (`debroid attach`/`launch`/`break`/`poll`/`inspect`/`eval`). **Follow these rules strictly to avoid wasted turns and context bloat.**
 
 ## 🧭 Choose the Right Workflow First
 
 | Task | Tool Mode | Output Format | Required Reading |
 | :--- | :--- | :--- | :--- |
-| **Building or iterating on UI, Compose screens, `ViewModel`s, or Kotlin/Java logic on a running app** | `debroid hot-reload` *(standalone JVMTI watcher — **no** `debroid daemon` needed)* | Single-line plain-text `[STATUS]` events | **Read [`references/hot-reload.md`](./references/hot-reload.md) immediately** (`~/.debroid/skills/debroid-cli/references/hot-reload.md`) |
+| **Building or iterating on UI, Compose screens, `ViewModel`s, or Kotlin/Java logic on a running app** | `debroid hot-reload` *(standalone JVMTI watcher — **no** `debroid daemon` needed)* | Single-line plain-text `[STATUS]` events | **Read `~/.debroid/skills/debroid-cli/references/hot-reload.md` first** *(or `./references/hot-reload.md` if loaded from repo)* |
 | **Setting breakpoints/watchpoints, stepping, inspecting heap/locals, or evaluating runtime expressions** | `debroid attach` / `launch` / `break` / `poll` / `pause-state` / `inspect` / `eval` *(daemon-backed JDWP)* | Single-line compact JSON | Follow **Standard Debugging Workflow** below |
 
 ## 🎯 Trigger Conditions
@@ -147,7 +147,7 @@ To watch project source files and hot-reload Kotlin/Java code or Jetpack Compose
 ```bash
 debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [--interval-ms <ms>] [--once] [--no-fallback] [--java-home <path>] [--gradle-args <args>...] [--refresh] [--verbose]
 ```
-> 📖 **MANDATORY REFERENCE FOR HOT RELOAD:** Whenever you use `debroid hot-reload`, **read [`references/hot-reload.md`](./references/hot-reload.md) first** (also available at `~/.debroid/skills/debroid-cli/references/hot-reload.md`) for the required workflow, status event parsing, state preservation rules, Dos & Don'ts, and troubleshooting. Never run `javap` or inspect `.class`/`.dex`/`build/` internals—only edit source files, watch `debroid hot-reload` status lines, and verify on device.
+> 📖 **MANDATORY REFERENCE FOR HOT RELOAD:** Before running `debroid hot-reload`, read **`~/.debroid/skills/debroid-cli/references/hot-reload.md`** (or `./references/hot-reload.md` in-repo) for universal harness startup patterns (streaming, background jobs, and plain POSIX shell), `[STATUS]` event parsing, phase-timing & log-based self-diagnosis, state preservation rules, and troubleshooting. Never inspect `.class`/`.dex`/`build/` artifacts with `javap`/`dexdump`—use `[STATUS]` lines, `~/.debroid/hotreload/verbose-*.log`, `debroid-hotreload` logcat, and on-device UI verification.
 
 ## 🚨 Common Pitfalls & Error Recovery
 - **Error: "Failed to communicate with daemon"**: The daemon isn't running. Run `debroid daemon &`.
