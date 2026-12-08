@@ -171,8 +171,6 @@ Here is the full list of commands and their signatures (note: all commands suppo
 | `update` | `debroid update [--check-only] [--pretty]` | Checks for CLI updates or performs an in-place self-update to the latest release |
 | `hot-reload` | `debroid hot-reload <app_id> [-d/--project-dir=<path>] [-v/--variant=<variant>] [--interval-ms=<ms>] [--once] [--no-fallback] [--java-home=<path>] [--gradle-args=<args>...] [--refresh] [--verbose]` | Watches source files and hot-reloads bytecode and Compose UI via JVMTI (streams plain-text `[STATUS]` events) |
 
-Use the Android CLI to verify on-device UI. Run `android layout` to check text and bounds, or `android screen capture -o screen.png` to inspect the rendered frame. After fixing a recovered Compose runtime error, capture the frame before querying the layout or interacting with the screen. `[ERROR] code=COMPOSE_NO_FRAME` means Debroid could not confirm that Compose redrew after the fix. See the [hot-reload troubleshooting guide](skills/debroid-cli/references/hot-reload.md#44-complete-error-code--symptom-recovery-table).
-
 > **Daemon Logs:** When the background daemon is automatically spawned by CLI commands, stdout and stderr logs are recorded in `~/.debroid/daemon.log` for troubleshooting and startup diagnostics.
 >
 > **Security Note:** The Debroid daemon listens on `localhost` (127.0.0.1) without authentication to enable fast communication with the CLI. It exposes live JVM manipulation. Only run Debroid on a machine where every local user is fully trusted.

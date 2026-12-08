@@ -15,10 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **AI Agent Skill Playbook:** Updated `SKILL.md` and added `skills/debroid-cli/references/hot-reload.md` with project-size latency expectations, harness-specific workflows, target discovery, hot-reload-friendly coding patterns, and error-recovery guidance.
 
 ### Fixed
-- **Compose Hot Reload:** Keep lazy-list items and dialog buttons bound to their own lambdas when items are inserted or removed. Saving a fix after a Compose runtime error redraws the screen in place. If the agent cannot confirm recovery, hot reload reports `COMPOSE_NO_FRAME`.
 
 ### Changed
-- **Hot-Reload Verification Guide:** Prefer the Android CLI to inspect the UI hierarchy and capture rendered frames on the device.
 
 ## [v0.3.3] - 2026-10-26
 
