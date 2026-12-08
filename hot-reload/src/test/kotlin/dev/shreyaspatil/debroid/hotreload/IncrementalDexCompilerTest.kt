@@ -411,6 +411,7 @@ class IncrementalDexCompilerTest {
         )
 
         d8Commands.clear()
+        compiler.commitAppliedPatchesToDeviceStore()
         val pass2Outcome = compiler.compileAndDex(
             mapOf(appModule to listOf(sourceFile)),
             File(tempDir, "staging2")
@@ -432,6 +433,7 @@ class IncrementalDexCompilerTest {
         assertEquals(null, pass2Success.combinedDexFile)
 
         // Pass 3: Editing ViewModel again must NOT revert $DefaultImpls to kotlinc's $jd bridge
+        compiler.commitAppliedPatchesToDeviceStore()
         val pass3Outcome = compiler.compileAndDex(
             mapOf(appModule to listOf(sourceFile)),
             File(tempDir, "staging3")
@@ -510,6 +512,7 @@ class IncrementalDexCompilerTest {
         assertEquals(2, gradleCommands.size) // :core + dependent :app
 
         gradleCommands.clear()
+        compiler.commitAppliedPatchesToDeviceStore()
         val pass2 = compiler.compileAndDex(mapOf(coreModule to listOf(coreSrc)), File(tempDir, "s2"))
         assertTrue(pass2 is CompilationOutcome.Success)
         assertTrue((pass2 as CompilationOutcome.Success).classPayloads.isEmpty())
@@ -596,6 +599,7 @@ class IncrementalDexCompilerTest {
             }
             """.trimIndent()
         )
+        compiler.commitAppliedPatchesToDeviceStore()
         val res2 = compiler.compileAndDex(mapOf(appModule to listOf(vmSrcFile)), File(tempDir, "ksp2"))
         assertTrue(res2 is CompilationOutcome.Success)
         assertFalse(":app:kspDebugKotlin" in gradleCommands.single())
@@ -689,6 +693,7 @@ class IncrementalDexCompilerTest {
             pass1Classes
         )
 
+        compiler.commitAppliedPatchesToDeviceStore()
         val pass2 = compiler.compileAndDex(mapOf(appModule to listOf(srcFile)), File(tempDir, "hr_s2"))
         assertTrue(pass2 is CompilationOutcome.Success)
         val pass2Classes = (pass2 as CompilationOutcome.Success).classPayloads.map { it.className }

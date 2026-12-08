@@ -36,13 +36,45 @@ class IncrementalDexCompiler(
         val sha256: String
     )
 
-    private val classMetaByModule = mutableMapOf<String, MutableMap<String, ClassFileMeta>>()
-    private val classBytesByModule = mutableMapOf<String, MutableMap<String, ByteArray>>()
+    private data class ClassBaseline(
+        val meta: MutableMap<String, MutableMap<String, ClassFileMeta>> = mutableMapOf(),
+        val bytes: MutableMap<String, MutableMap<String, ByteArray>> = mutableMapOf(),
+        val dex: MutableMap<String, MutableMap<String, ByteArray>> = mutableMapOf(),
+        val stubs: MutableMap<String, MutableMap<String, AdditiveClassMerger.DexClassMembers>> = mutableMapOf(),
+        val redirectedInterfaces: MutableMap<String, MutableMap<String, List<Pair<String, String>>>> = mutableMapOf(),
+        val classRenames: MutableMap<String, MutableMap<String, String>> = mutableMapOf(),
+        val fieldRenames: MutableMap<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>> = mutableMapOf(),
+        val methodRenames: MutableMap<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>> = mutableMapOf(),
+        val runningGroupKeys: MutableMap<String, ByteArray> = mutableMapOf()
+    ) {
+        fun fork() = ClassBaseline(
+            meta = meta.toMutableMap(),
+            bytes = bytes.toMutableMap(),
+            dex = dex.mapValuesTo(mutableMapOf()) { it.value.toMutableMap() },
+            stubs = stubs.mapValuesTo(mutableMapOf()) { it.value.toMutableMap() },
+            redirectedInterfaces = redirectedInterfaces.toMutableMap(),
+            classRenames = classRenames.toMutableMap(),
+            fieldRenames = fieldRenames.toMutableMap(),
+            methodRenames = methodRenames.toMutableMap(),
+            runningGroupKeys = runningGroupKeys.toMutableMap()
+        )
+    }
+
+    private var classBaseline = ClassBaseline()
+    private var pendingClassBaseline: ClassBaseline? = null
+    private val classMetaByModule get() = classBaseline.meta
+    private val classBytesByModule get() = classBaseline.bytes
+    private val dexBytesByModule get() = classBaseline.dex
+    private val cumulativeStubsByModule get() = classBaseline.stubs
+    private val redirectedInterfacesByModule get() = classBaseline.redirectedInterfaces
+    private val activeClassRenamesByModule get() = classBaseline.classRenames
+    private val activeFieldRenamesByModule get() = classBaseline.fieldRenames
+    private val activeMethodRenamesByModule get() = classBaseline.methodRenames
+    private val runningGroupKeyBytesByClass get() = classBaseline.runningGroupKeys
     private val apkBaselineMetaByModule = mutableMapOf<String, Map<String, ClassFileMeta>>()
     private val apkBaselineBytesByModule = mutableMapOf<String, Map<String, ByteArray>>()
     private val sessionPatchDirsByModule = mutableMapOf<String, MutableList<File>>()
     private var lastFreshPatchDirsByModule: Map<String, File> = emptyMap()
-    private val dexBytesByModule = mutableMapOf<String, MutableMap<String, ByteArray>>()
     private val baselineDexFilesByModule = mutableMapOf<String, Map<String, File>>()
     private val baselineDexMembersByClassName = mutableMapOf<String, AdditiveClassMerger.DexClassMembers>()
     private val appMergedDexFiles = mutableListOf<File>()
@@ -53,17 +85,6 @@ class IncrementalDexCompiler(
     private var deviceBaseApkIndexed = false
     private val moduleDirsByPath = mutableMapOf<String, File>()
     private val knownModulesByPath = LinkedHashMap<String, GradleModule>()
-    private val cumulativeStubsByModule =
-        mutableMapOf<String, MutableMap<String, AdditiveClassMerger.DexClassMembers>>()
-    private val redirectedInterfacesByModule =
-        mutableMapOf<String, MutableMap<String, List<Pair<String, String>>>>()
-    private val activeClassRenamesByModule =
-        mutableMapOf<String, MutableMap<String, String>>()
-    private val activeFieldRenamesByModule =
-        mutableMapOf<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>>()
-    private val activeMethodRenamesByModule =
-        mutableMapOf<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>>()
-    private val runningGroupKeyBytesByClass = mutableMapOf<String, ByteArray>()
     private val runningSyntheticsByOwner = mutableMapOf<String, List<DexSyntheticRewriter.SyntheticProfile>>()
     private val pendingUpdatedSyntheticsByOwner = LinkedHashMap<String, List<DexSyntheticRewriter.SyntheticProfile>>()
     private val syntheticCountByOwnerClass = mutableMapOf<String, Int>()
@@ -140,9 +161,8 @@ class IncrementalDexCompiler(
         activeMethodRenamesByModule.clear()
         runningGroupKeyBytesByClass.clear()
         runningSyntheticsByOwner.clear()
-        pendingUpdatedSyntheticsByOwner.clear()
         syntheticCountByOwnerClass.clear()
-        pendingDevicePatchEntries.clear()
+        discardPendingPatches()
         lastFreshPatchDirsByModule = emptyMap()
         clearSessionPatchDirectories(modules)
         appMergedDexIndexed = false
@@ -186,6 +206,8 @@ class IncrementalDexCompiler(
     }
 
     fun commitAppliedPatchesToDeviceStore() {
+        pendingClassBaseline?.let { classBaseline = it }
+        pendingClassBaseline = null
         if (pendingUpdatedSyntheticsByOwner.isNotEmpty()) {
             runningSyntheticsByOwner.putAll(pendingUpdatedSyntheticsByOwner)
             pendingUpdatedSyntheticsByOwner.clear()
@@ -194,6 +216,30 @@ class IncrementalDexCompiler(
         pendingDevicePatchEntries.clear()
         if (entries.isEmpty()) return
         devicePatchStore?.saveAppliedPatches(entries, appInstallTimeProvider?.invoke())
+    }
+
+    internal fun discardPendingPatches() {
+        pendingClassBaseline = null
+        pendingUpdatedSyntheticsByOwner.clear()
+        pendingDevicePatchEntries.clear()
+    }
+
+    private inline fun stageClassBaseline(prepare: () -> CompilationOutcome): CompilationOutcome {
+        discardPendingPatches()
+        val running = classBaseline
+        classBaseline = running.fork()
+        val outcome = try {
+            prepare().also {
+                if (it is CompilationOutcome.Success) pendingClassBaseline = classBaseline
+            }
+        } finally {
+            classBaseline = running
+            if (pendingClassBaseline == null) discardPendingPatches()
+        }
+        if (outcome is CompilationOutcome.Success && outcome.classPayloads.isEmpty()) {
+            commitAppliedPatchesToDeviceStore()
+        }
+        return outcome
     }
 
     private fun hasGradleWrapper(): Boolean =
@@ -337,9 +383,8 @@ class IncrementalDexCompiler(
         activeMethodRenamesByModule.clear()
         runningGroupKeyBytesByClass.clear()
         runningSyntheticsByOwner.clear()
-        pendingUpdatedSyntheticsByOwner.clear()
         syntheticCountByOwnerClass.clear()
-        pendingDevicePatchEntries.clear()
+        discardPendingPatches()
         lastFreshPatchDirsByModule = emptyMap()
         devicePatchStore?.clearAll(appInstallTimeProvider?.invoke())
     }
@@ -348,14 +393,20 @@ class IncrementalDexCompiler(
         editedModulesAndFiles: Map<GradleModule, List<File>>,
         stagingDir: File
     ): CompilationOutcome {
-        val diffStartMs = System.currentTimeMillis()
         for (module in editedModulesAndFiles.keys) {
             if (module.gradlePath !in apkBaselineMetaByModule) {
                 snapshotSingleModule(module)
             }
         }
         resetToApkBaseline()
+        return stageClassBaseline { packageSessionEdits(editedModulesAndFiles, stagingDir) }
+    }
 
+    private fun packageSessionEdits(
+        editedModulesAndFiles: Map<GradleModule, List<File>>,
+        stagingDir: File
+    ): CompilationOutcome {
+        val diffStartMs = System.currentTimeMillis()
         val allTargetModules = LinkedHashMap<GradleModule, List<File>>()
         allTargetModules.putAll(editedModulesAndFiles)
         for (modulePath in apkBaselineMetaByModule.keys) {
@@ -576,12 +627,10 @@ class IncrementalDexCompiler(
             File(moduleDir, "build/intermediates/kotlin-classes/$modVariant").isDirectory
     }
 
-    @Suppress("ReturnCount")
     fun compileAndDex(
         changesByModule: Map<GradleModule, List<File>>,
         stagingDir: File
     ): CompilationOutcome {
-        val compileStartMs = System.currentTimeMillis()
         synchronized(snapshotLock) {
             for (module in changesByModule.keys) {
                 if (module.gradlePath !in classMetaByModule) {
@@ -589,7 +638,15 @@ class IncrementalDexCompiler(
                 }
             }
         }
+        return stageClassBaseline { compilePatch(changesByModule, stagingDir) }
+    }
 
+    @Suppress("ReturnCount")
+    private fun compilePatch(
+        changesByModule: Map<GradleModule, List<File>>,
+        stagingDir: File
+    ): CompilationOutcome {
+        val compileStartMs = System.currentTimeMillis()
         lastFreshPatchDirsByModule = emptyMap()
         val primaryCompileRes = compilePrimaryModules(changesByModule)
         val compileMs = System.currentTimeMillis() - compileStartMs

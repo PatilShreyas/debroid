@@ -436,12 +436,14 @@ class HotReloadPrecisionTest {
         )
 
         // Pass 2: Editing bottom lambda (disk lambda-4$1) MUST redefine running lambda-3$1 in place!
+        compiler.commitAppliedPatchesToDeviceStore()
         val res2 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st2"))
         assertTrue(res2 is CompilationOutcome.Success)
         val classes2 = (res2 as CompilationOutcome.Success).classPayloads.map { it.className }
         assertEquals(listOf("com.example.ComposableSingletons\$ListScreenKt\$lambda-3\$1"), classes2)
 
         // Pass 3: Removing NEW_TOP shifts 1,2,3 back to identity -> 0 lambdas sent!
+        compiler.commitAppliedPatchesToDeviceStore()
         val res3 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st3"))
         assertTrue(res3 is CompilationOutcome.Success)
         assertTrue((res3 as CompilationOutcome.Success).classPayloads.isEmpty())
@@ -490,7 +492,7 @@ class HotReloadPrecisionTest {
     }
 
     @Test
-    fun `shifted invokedynamic singleton bodies keep their running slots`() {
+    fun `shifted invokedynamic singleton bodies keep their running slots across failed and applied patches`() {
         val app = File(tempDir, "indy-app").apply { mkdirs() }
         val classes = File(app, "build/tmp/kotlin-classes/debug").apply { mkdirs() }
         val source = File(app, "src/main/kotlin/com/example/Screen.kt").apply {
@@ -530,6 +532,7 @@ class HotReloadPrecisionTest {
         compileHolder(Triple(10, "first", "Go"), Triple(11, "second", "Go"), Triple(12, "footer", "Footer"))
         val baseline = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(holderClass.readBytes())
         var patchedHolder = ByteArray(0)
+        var rejectDex = true
         val runner = object : CommandRunner {
             override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
                 if (command.first() != "/mock/d8") {
@@ -542,6 +545,7 @@ class HotReloadPrecisionTest {
                     holderClass.setLastModified(holderClass.lastModified() + 5_000L)
                     return Result.success("BUILD SUCCESSFUL")
                 }
+                if (rejectDex) return Result.failure(IllegalStateException("D8 rejected fixture"))
                 patchedHolder = File(command.single { it.endsWith(".class") }).readBytes()
                 val outDir = File(command[command.indexOf("--output") + 1])
                 File(outDir, "com/example/$holderName.dex").apply {
@@ -555,18 +559,29 @@ class HotReloadPrecisionTest {
         val compiler = IncrementalDexCompiler(tempDir, "debug", runner, d8PathProvider = { "/mock/d8" })
         compiler.snapshotModuleClasses(listOf(module))
 
-        val patch = compiler.compileAndDex(mapOf(module to listOf(source)), File(tempDir, "indy-staging"))
-            as CompilationOutcome.Success
+        val changes = mapOf(module to listOf(source))
+        val rejected = compiler.compileAndDex(changes, File(tempDir, "indy-d8-failed"))
+        assertEquals("DEX_FAILED", (rejected as CompilationOutcome.ToolError).code)
+        rejectDex = false
+
+        val prepared = compiler.compileAndDex(changes, File(tempDir, "indy-agent-failed"))
+        assertTrue((prepared as CompilationOutcome.Success).classPayloads.single().reinitClinit)
+        val rejectedFields = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(patchedHolder).keys
+        compiler.discardPendingPatches()
+
+        val patch = compiler.compileAndDex(changes, File(tempDir, "indy-staging")) as CompilationOutcome.Success
         assertTrue(patch.classPayloads.single().reinitClinit)
         val updates = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(patchedHolder)
-        assertEquals(
-            mapOf(
-                ("lambda\$10\$hr1" to "Ljava/util/function/Supplier;") to
-                    "INDY:newRow:()Ljava/lang/String;"
-            ),
-            updates
-        )
+        val (newField, target) = updates.entries.single()
+        assertTrue(newField.first.startsWith("lambda\$10\$hr"))
+        assertEquals("Ljava/util/function/Supplier;", newField.second)
+        assertEquals("INDY:newRow:()Ljava/lang/String;", target)
         assertTrue(updates.keys.intersect(baseline.keys).isEmpty())
+        assertTrue(updates.keys.intersect(rejectedFields).isEmpty())
+
+        compiler.commitAppliedPatchesToDeviceStore()
+        val afterApply = compiler.compileAndDex(changes, File(tempDir, "indy-applied")) as CompilationOutcome.Success
+        assertTrue(afterApply.classPayloads.isEmpty())
     }
 
     @Test
@@ -779,12 +794,14 @@ class HotReloadPrecisionTest {
         assertEquals(f3, newSlotEntries.first().key.second)
 
         // Pass 2: Edit Footer literal -> ONLY running lambda-5$1 redefined!
+        compiler.commitAppliedPatchesToDeviceStore()
         val res2 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "dl_st2"))
         assertTrue(res2 is CompilationOutcome.Success)
         val classes2 = (res2 as CompilationOutcome.Success).classPayloads.map { it.className }
         assertEquals(listOf("com.example.ComposableSingletons\$DialogListKt\$lambda-5\$1"), classes2)
 
         // Pass 3: Remove NEW_TOP -> no added $hr classes, dialog callers untouched!
+        compiler.commitAppliedPatchesToDeviceStore()
         val res3 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "dl_st3"))
         assertTrue(res3 is CompilationOutcome.Success)
         val classes3 = (res3 as CompilationOutcome.Success).classPayloads.map { it.className }

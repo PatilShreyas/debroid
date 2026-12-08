@@ -648,6 +648,8 @@ class HotReloadSession(
                 tracker.commitChanges(changes)
                 recordSessionModifiedFiles(changes)
             }
+        } else {
+            compiler.discardPendingPatches()
         }
         when (agentRes) {
             is AgentExecutionResult.Success -> {

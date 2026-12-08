@@ -151,6 +151,8 @@ debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [
 
 Prefer the Android CLI for on-device verification. Use `android layout` to check text and bounds. After fixing `[RUNTIME_ERROR] recovered`, use `android screen capture -o screen.png` to verify the rendered frame before querying the layout or interacting with the UI. If that command is unavailable or produces an unreadable image, use the ADB capture fallback in the hot-reload reference. If the watcher reports `code=COMPOSE_NO_FRAME`, inspect the on-device hot-reload logs and check whether the fixed UI appeared.
 
+Compose error recovery can rebuild affected composition roots. Those roots count toward `state_reset`, and their remembered UI state may reset.
+
 ## 🚨 Common Pitfalls & Error Recovery
 - **Error: "Failed to communicate with daemon"**: The daemon isn't running. Run `debroid daemon &`.
 - **Error: "AbsentInformationException"**: The app is not debuggable or was obfuscated by ProGuard. Ensure `android:debuggable="true"` in the Manifest.
