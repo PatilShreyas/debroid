@@ -23,7 +23,8 @@ class DevicePatchStore(
         val className: String,
         val classBytes: ByteArray?,
         val dexBytes: ByteArray?,
-        val syntheticCount: Int? = null
+        val syntheticCount: Int? = null,
+        val syntheticOwnerClassName: String? = null
     )
 
     data class LoadedModulePatches(
@@ -108,6 +109,22 @@ class DevicePatchStore(
         return LoadedModulePatches(classMap, dexMap, synthCounts)
     }
 
+    fun loadSyntheticDexBytesForOwner(ownerBinaryName: String): Map<String, ByteArray> {
+        val ownerDir = syntheticOwnerDirFor(ownerBinaryName)
+        if (!ownerDir.isDirectory) return emptyMap()
+        val result = LinkedHashMap<String, ByteArray>()
+        ownerDir.walkTopDown()
+            .filter { it.isFile && it.extension == "dex" }
+            .forEach { file ->
+                val clsName = file.relativeTo(ownerDir)
+                    .invariantSeparatorsPath
+                    .removeSuffix(".dex")
+                    .replace('/', '.')
+                runCatching { file.readBytes() }.getOrNull()?.let { result[clsName] = it }
+            }
+        return result
+    }
+
     fun saveAppliedPatches(
         entries: List<AppliedPatchEntry>,
         currentInstallTime: String?
@@ -120,8 +137,16 @@ class DevicePatchStore(
             }
             val synthUpdatesByModule = LinkedHashMap<String, MutableMap<String, Int>>()
             for (entry in entries) {
-                val modDir = moduleDirFor(entry.modulePath)
                 val relPath = entry.className.replace('.', '/')
+                if (entry.syntheticOwnerClassName != null) {
+                    entry.dexBytes?.let { bytes ->
+                        val out = File(syntheticOwnerDirFor(entry.syntheticOwnerClassName), "$relPath.dex")
+                        out.parentFile?.mkdirs()
+                        out.writeBytes(bytes)
+                    }
+                    continue
+                }
+                val modDir = moduleDirFor(entry.modulePath)
                 entry.classBytes?.let { bytes ->
                     val out = File(File(modDir, "classes"), "$relPath.class")
                     out.parentFile?.mkdirs()
@@ -194,6 +219,14 @@ class DevicePatchStore(
             .take(MODULE_HASH_BYTES)
             .joinToString("") { "%02x".format(Locale.US, it) }
         return File(File(storeDir, "modules"), hash)
+    }
+
+    private fun syntheticOwnerDirFor(ownerBinaryName: String): File {
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(ownerBinaryName.toByteArray(StandardCharsets.UTF_8))
+            .take(MODULE_HASH_BYTES)
+            .joinToString("") { "%02x".format(Locale.US, it) }
+        return File(File(storeDir, "synthetics"), hash)
     }
 
     companion object {

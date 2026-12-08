@@ -16,6 +16,13 @@ import java.util.Locale
     "LongParameterList"
 )
 internal object ClassBytecodeAnalyzer {
+    enum class ExecutableChangeKind {
+        IDENTICAL_BYTES,
+        LINES_ONLY,
+        GROUP_KEYS_ONLY,
+        CHANGED
+    }
+
     data class ComposeRememberDiff(
         val resetScopeKeys: Set<Int> = emptySet(),
         val resetAllClassScopes: Boolean = false,
@@ -98,6 +105,13 @@ internal object ClassBytecodeAnalyzer {
         "composableLambda",
         "composableLambdaInstance"
     )
+    private val composeGroupKeyMethods = setOf(
+        "startRestartGroup",
+        "startReplaceGroup",
+        "startReplaceableGroup",
+        "startMovableGroup"
+    )
+    private val hrRenameSuffixRegex = Regex("\\\$hr\\d+")
     private val lazyLayoutScopeDescriptors = setOf(
         "Landroidx/compose/foundation/lazy/LazyListScope;",
         "Landroidx/compose/foundation/lazy/grid/LazyGridScope;",
@@ -136,6 +150,7 @@ internal object ClassBytecodeAnalyzer {
         val utf8Pool: Map<Int, String>,
         val classNameIdxByCp: Map<Int, Int>,
         val classNameOffsetByCp: Map<Int, Int>,
+        val intConstOffsetByCp: Map<Int, Int> = emptyMap(),
         val constValByCp: Map<Int, String>,
         val memberRefByCp: Map<Int, Triple<Int, Int, Int>>,
         val nameAndTypeByCp: Map<Int, Pair<Int, Int>>,
@@ -405,11 +420,19 @@ internal object ClassBytecodeAnalyzer {
         return true
     }
 
-    fun hasExecutableBytecodeChange(previousBytes: ByteArray?, currentBytes: ByteArray): Boolean {
-        if (previousBytes == null) return true
-        if (previousBytes.contentEquals(currentBytes)) return false
-        val prev = runCatching { parseDetailedClass(previousBytes) }.getOrNull() ?: return true
-        val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return true
+    fun hasExecutableBytecodeChange(previousBytes: ByteArray?, currentBytes: ByteArray): Boolean =
+        classifyExecutableChange(previousBytes, currentBytes) == ExecutableChangeKind.CHANGED
+
+    fun classifyExecutableChange(
+        previousBytes: ByteArray?,
+        currentBytes: ByteArray
+    ): ExecutableChangeKind {
+        if (previousBytes == null) return ExecutableChangeKind.CHANGED
+        if (previousBytes.contentEquals(currentBytes)) return ExecutableChangeKind.IDENTICAL_BYTES
+        val prev = runCatching { parseDetailedClass(previousBytes) }.getOrNull()
+            ?: return ExecutableChangeKind.CHANGED
+        val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull()
+            ?: return ExecutableChangeKind.CHANGED
 
         if (prev.accessFlags != curr.accessFlags ||
             prev.thisInternalName != curr.thisInternalName ||
@@ -417,7 +440,7 @@ internal object ClassBytecodeAnalyzer {
             prev.interfaces != curr.interfaces ||
             prev.visibleAnnotationsSig != curr.visibleAnnotationsSig
         ) {
-            return true
+            return ExecutableChangeKind.CHANGED
         }
 
         val prevFields = prev.fields.map {
@@ -426,24 +449,202 @@ internal object ClassBytecodeAnalyzer {
         val currFields = curr.fields.map {
             listOf(it.accessFlags, it.name, it.descriptor, it.constantValue, it.visibleAnnotationsSig)
         }
-        if (prevFields != currFields) return true
+        if (prevFields != currFields) return ExecutableChangeKind.CHANGED
 
-        if (prev.methods.size != curr.methods.size) return true
+        if (prev.methods.size != curr.methods.size) return ExecutableChangeKind.CHANGED
         val prevMethods = prev.methods.associateBy { it.name to it.descriptor }
         val currMethods = curr.methods.associateBy { it.name to it.descriptor }
-        if (prevMethods.keys != currMethods.keys) return true
+        if (prevMethods.keys != currMethods.keys) return ExecutableChangeKind.CHANGED
 
+        var anyGroupKeyDiff = false
         for ((key, currMethod) in currMethods) {
-            val prevMethod = prevMethods[key] ?: return true
-            if (prevMethod.accessFlags != currMethod.accessFlags) return true
-            if (prevMethod.exceptionTableSig != currMethod.exceptionTableSig) return true
-            if (prevMethod.visibleAnnotationsSig != currMethod.visibleAnnotationsSig) return true
-            val prevSig = normalizeMethodInstructions(prev, prevMethod, expandIndy = true)
-            val currSig = normalizeMethodInstructions(curr, currMethod, expandIndy = true)
-            if (prevSig != currSig) return true
+            val prevMethod = prevMethods[key] ?: return ExecutableChangeKind.CHANGED
+            if (prevMethod.accessFlags != currMethod.accessFlags) return ExecutableChangeKind.CHANGED
+            if (prevMethod.exceptionTableSig != currMethod.exceptionTableSig) return ExecutableChangeKind.CHANGED
+            if (prevMethod.visibleAnnotationsSig != currMethod.visibleAnnotationsSig) {
+                return ExecutableChangeKind.CHANGED
+            }
+            val prevStrict = normalizeMethodInstructions(prev, prevMethod, expandIndy = true)
+            val currStrict = normalizeMethodInstructions(curr, currMethod, expandIndy = true)
+            if (prevStrict != currStrict) {
+                val prevPositional = normalizeMethodInstructions(
+                    cls = prev,
+                    method = prevMethod,
+                    expandIndy = true,
+                    normalizeGroupKeys = true
+                )
+                val currPositional = normalizeMethodInstructions(
+                    cls = curr,
+                    method = currMethod,
+                    expandIndy = true,
+                    normalizeGroupKeys = true
+                )
+                if (prevPositional != currPositional) {
+                    return ExecutableChangeKind.CHANGED
+                }
+                anyGroupKeyDiff = true
+            }
         }
 
-        return false
+        return if (anyGroupKeyDiff) {
+            ExecutableChangeKind.GROUP_KEYS_ONLY
+        } else {
+            ExecutableChangeKind.LINES_ONLY
+        }
+    }
+
+    /**
+     * Writes the running app's Compose group keys (`startRestartGroup`, `startReplaceGroup`,
+     * `startMovableGroup`, `rememberComposableLambda`, etc.) back into matching methods of
+     * [currentBytes] so unchanged groups keep their SlotTable state when another method or
+     * literal in the same class is redefined.
+     */
+    fun restoreRunningComposeGroupKeys(
+        runningBytes: ByteArray?,
+        currentBytes: ByteArray
+    ): ByteArray {
+        if (runningBytes == null) return currentBytes
+        val prev = runCatching { parseDetailedClass(runningBytes) }.getOrNull() ?: return currentBytes
+        val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return currentBytes
+
+        val prevMethods = prev.methods.associateBy { it.name to it.descriptor }
+        data class KeyPatch(
+            val codeOffset: Int,
+            val opcode: Int,
+            val oldCpIdx: Int,
+            val targetKey: Int
+        )
+
+        val patches = mutableListOf<KeyPatch>()
+        val groupSiteOffsetsByCp = HashMap<Int, MutableSet<Int>>()
+
+        for (currMethod in curr.methods) {
+            val currCode = currMethod.codeBytes ?: continue
+            if (currMethod.codeOffsetInClass <= 0) continue
+            val prevMethod = prevMethods[currMethod.name to currMethod.descriptor] ?: continue
+            val prevCode = prevMethod.codeBytes ?: continue
+
+            val prevInsns = walkBytecode(prev, prevCode)
+            val currInsns = walkBytecode(curr, currCode)
+            val prevSites = findComposeGroupKeySites(prev, prevInsns)
+            val currSites = findComposeGroupKeySites(curr, currInsns)
+            if (prevSites.isEmpty() || prevSites.size != currSites.size) continue
+            if (prevSites.map { it.callKind } != currSites.map { it.callKind }) continue
+
+            for (i in currSites.indices) {
+                val ps = prevSites[i]
+                val cs = currSites[i]
+                if (cs.opcode == 0x12 || cs.opcode == 0x13) {
+                    groupSiteOffsetsByCp.getOrPut(cs.cpIdx) { mutableSetOf() }
+                        .add(currMethod.codeOffsetInClass + cs.pc)
+                    if (ps.keyValue != cs.keyValue) {
+                        patches.add(
+                            KeyPatch(
+                                codeOffset = currMethod.codeOffsetInClass + cs.pc,
+                                opcode = cs.opcode,
+                                oldCpIdx = cs.cpIdx,
+                                targetKey = ps.keyValue
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        if (patches.isEmpty()) return currentBytes
+
+        // Check which CONSTANT_Integer CP indices are referenced outside our patched group sites
+        val nonGroupCpRefs = collectNonGroupIntegerCpRefs(curr, groupSiteOffsetsByCp)
+        val inPlaceTargetByCp = HashMap<Int, Int>()
+        val remainingPatches = mutableListOf<KeyPatch>()
+        val patchesByCp = patches.groupBy { it.oldCpIdx }
+
+        for ((cpIdx, cpPatches) in patchesByCp) {
+            val distinctTargets = cpPatches.map { it.targetKey }.distinct()
+            val canPatchInPlace = cpIdx !in nonGroupCpRefs &&
+                distinctTargets.size == 1 &&
+                cpIdx in curr.intConstOffsetByCp
+            if (canPatchInPlace) {
+                inPlaceTargetByCp[cpIdx] = distinctTargets.single()
+            } else {
+                remainingPatches.addAll(cpPatches)
+            }
+        }
+
+        val cloned = currentBytes.clone()
+        for ((cpIdx, targetVal) in inPlaceTargetByCp) {
+            val off = curr.intConstOffsetByCp[cpIdx] ?: continue
+            writeS4InPlace(cloned, off, targetVal)
+        }
+        if (remainingPatches.isEmpty()) return cloned
+
+        // For shared CP slots, append fresh CONSTANT_Integer entries and retarget ldc_w / ldc (<= 255)
+        val extraInts = LinkedHashMap<Int, Int>() // intVal -> newCpIdx
+        var nextCp = curr.cpCount
+        val extraCpOut = ByteArrayOutputStream()
+        val rewriteCandidates = mutableListOf<Pair<KeyPatch, Int>>()
+        for (p in remainingPatches) {
+            val assignedCp = extraInts.getOrPut(p.targetKey) {
+                val idx = nextCp++
+                extraCpOut.write(CP_TAG_INTEGER)
+                writeU4(extraCpOut, p.targetKey)
+                idx
+            }
+            if (p.opcode == 0x13 || (p.opcode == 0x12 && assignedCp <= 0xFF)) {
+                rewriteCandidates.add(p to assignedCp)
+            }
+        }
+        if (rewriteCandidates.isEmpty()) return cloned
+
+        val extraCpBytes = extraCpOut.toByteArray()
+        val cpGrowth = extraCpBytes.size
+        val rebuilt = ByteArrayOutputStream(cloned.size + cpGrowth)
+        rebuilt.write(cloned, 0, 8)
+        writeU2(rebuilt, nextCp)
+        rebuilt.write(cloned, curr.cpStartOffset, curr.cpEndOffset - curr.cpStartOffset)
+        rebuilt.write(extraCpBytes)
+        rebuilt.write(cloned, curr.cpEndOffset, cloned.size - curr.cpEndOffset)
+        val outBytes = rebuilt.toByteArray()
+
+        for ((patch, newCpIdx) in rewriteCandidates) {
+            val adjustedPc = patch.codeOffset + cpGrowth
+            if (patch.opcode == 0x12) {
+                outBytes[adjustedPc + 1] = (newCpIdx and 0xFF).toByte()
+            } else if (patch.opcode == 0x13) {
+                outBytes[adjustedPc + 1] = ((newCpIdx ushr 8) and 0xFF).toByte()
+                outBytes[adjustedPc + 2] = (newCpIdx and 0xFF).toByte()
+            }
+        }
+        return outBytes
+    }
+
+    private fun collectNonGroupIntegerCpRefs(
+        cls: DetailedClass,
+        groupSiteOffsetsByCp: Map<Int, Set<Int>>
+    ): Set<Int> {
+        val result = HashSet<Int>()
+        for (m in cls.methods) {
+            val code = m.codeBytes ?: continue
+            if (m.codeOffsetInClass <= 0) continue
+            for (insn in walkBytecode(cls, code)) {
+                if (insn.opcode == 0x12 || insn.opcode == 0x13) {
+                    val cpIdx = insn.operand
+                    if (cpIdx in cls.intConstOffsetByCp) {
+                        val absOff = m.codeOffsetInClass + insn.pc
+                        if (absOff !in groupSiteOffsetsByCp[cpIdx].orEmpty()) {
+                            result.add(cpIdx)
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun writeS4InPlace(bytes: ByteArray, offset: Int, value: Int) {
+        bytes[offset] = ((value ushr 24) and 0xFF).toByte()
+        bytes[offset + 1] = ((value ushr 16) and 0xFF).toByte()
+        bytes[offset + 2] = ((value ushr 8) and 0xFF).toByte()
+        bytes[offset + 3] = (value and 0xFF).toByte()
     }
 
     fun isInterfaceClass(classBytes: ByteArray): Boolean {
@@ -1313,8 +1514,8 @@ internal object ClassBytecodeAnalyzer {
 
             val prevMethod = prevAllByKey[sigKey]
             val changed = prevMethod == null ||
-                normalizeMethodInstructions(prev, prevMethod, expandIndy = true) !=
-                normalizeMethodInstructions(curr, currMethod, expandIndy = true)
+                normalizeMethodInstructions(prev, prevMethod, expandIndy = true, normalizeGroupKeys = true) !=
+                normalizeMethodInstructions(curr, currMethod, expandIndy = true, normalizeGroupKeys = true)
             if (!changed) continue
 
             if (isComposable) {
@@ -1424,7 +1625,6 @@ internal object ClassBytecodeAnalyzer {
         val changedSegments = mutableListOf<ClinitSegment>()
         val unchangedSegments = mutableListOf<ClinitSegment>()
 
-        val isComposableSingletons = curr.thisInternalName.contains("ComposableSingletons\$")
         for (seg in currSegments) {
             val isSingletonInstance = (seg.fieldName == "INSTANCE" || seg.fieldName == "Companion") &&
                 prevSegByField.containsKey(seg.fieldName to seg.fieldDesc)
@@ -1433,8 +1633,7 @@ internal object ClassBytecodeAnalyzer {
                 continue
             }
             val prevSeg = prevSegByField[seg.fieldName to seg.fieldDesc]
-            val isComposableSingletonLambda = isComposableSingletons && seg.fieldName.startsWith("lambda")
-            if (prevSeg == null || prevSeg.signature != seg.signature || isComposableSingletonLambda) {
+            if (prevSeg == null || prevSeg.signature != seg.signature) {
                 changedSegments.add(seg)
             } else {
                 unchangedSegments.add(seg)
@@ -1514,10 +1713,27 @@ internal object ClassBytecodeAnalyzer {
                     val loaded = mutableSetOf<Int>()
                     val sigBuilder = StringBuilder()
 
-                    for (sInsn in segInsns) {
+                    val segGroupSites = findComposeGroupKeySites(cls, segInsns)
+                    val segGroupSiteByIdx = segGroupSites.withIndex().associate { (pos, site) ->
+                        site.insnIndex to "GROUP_KEY:${site.callKind}:$pos"
+                    }
+                    for ((localIdx, sInsn) in segInsns.withIndex()) {
                         extractLocalStoreIndex(sInsn)?.let { stored.add(it) }
                         extractLocalLoadIndex(sInsn)?.let { loaded.add(it) }
-                        sigBuilder.append(formatInsnSignature(cls, sInsn, methodsByKey)).append(';')
+                        val token = segGroupSiteByIdx[localIdx]
+                            ?: if (isComposeSourceInfoLdc(cls, segInsns, localIdx)) {
+                                "LDC:COMPOSE_SOURCE_INFO"
+                            } else {
+                                formatInsnSignature(
+                                    cls = cls,
+                                    insn = sInsn,
+                                    methodsByKey = methodsByKey,
+                                    expandIndy = true,
+                                    normalizeGroupKeys = true,
+                                    stripHrRenames = true
+                                )
+                            }
+                        sigBuilder.append(token).append(';')
                     }
 
                     segments.add(
@@ -1897,27 +2113,113 @@ internal object ClassBytecodeAnalyzer {
         else -> formatInsnSignature(cls, insn, methodsByKey)
     }
 
+    private data class ComposeGroupKeySite(
+        val insnIndex: Int,
+        val pc: Int,
+        val opcode: Int,
+        val cpIdx: Int,
+        val keyValue: Int,
+        val callKind: String
+    )
+
+    private fun findComposeGroupKeySites(
+        cls: DetailedClass,
+        insns: List<BytecodeInsn>
+    ): List<ComposeGroupKeySite> {
+        val sites = mutableListOf<ComposeGroupKeySite>()
+        val seenIndices = HashSet<Int>()
+        for ((idx, insn) in insns.withIndex()) {
+            if (insn.opcode !in 0xB6..0xB9) continue
+            val ref = cls.resolveMemberRef(insn.operand) ?: continue
+            val (owner, name, _) = ref
+            val keyIdx = when {
+                owner == COMPOSER_OWNER && name in composeGroupKeyMethods -> {
+                    if (name == "startMovableGroup") {
+                        // startMovableGroup(int key, Object dataKey)
+                        ((idx - 2) downTo maxOf(0, idx - 8)).firstOrNull { insns[it].intConstant != null }
+                    } else {
+                        ((idx - 1) downTo maxOf(0, idx - 3)).firstOrNull { insns[it].intConstant != null }
+                    }
+                }
+                owner == COMPOSABLE_LAMBDA_KT && name in composableLambdaFactories -> {
+                    // (int key, boolean tracked, Object block, ...)
+                    findComposableLambdaKeyIndex(insns, idx)
+                }
+                else -> null
+            } ?: continue
+
+            if (seenIndices.add(keyIdx)) {
+                val kInsn = insns[keyIdx]
+                val keyVal = kInsn.intConstant ?: continue
+                sites.add(
+                    ComposeGroupKeySite(
+                        insnIndex = keyIdx,
+                        pc = kInsn.pc,
+                        opcode = kInsn.opcode,
+                        cpIdx = kInsn.operand,
+                        keyValue = keyVal,
+                        callKind = name
+                    )
+                )
+            }
+        }
+        return sites
+    }
+
+    private fun findComposableLambdaKeyIndex(insns: List<BytecodeInsn>, callIdx: Int): Int? {
+        val windowStart = maxOf(0, callIdx - 32)
+        // Find the boolean tracked (iconst_0/iconst_1) preceded immediately by an int constant
+        for (back in (callIdx - 1) downTo (windowStart + 1)) {
+            val bInsn = insns[back]
+            if (bInsn.opcode == 0x03 || bInsn.opcode == 0x04) {
+                val prev = insns[back - 1]
+                if (prev.intConstant != null && (prev.opcode == 0x12 || prev.opcode == 0x13)) {
+                    return back - 1
+                }
+            }
+        }
+        return ((callIdx - 1) downTo windowStart).firstOrNull {
+            val k = insns[it]
+            k.intConstant != null && (k.opcode == 0x12 || k.opcode == 0x13)
+        }
+    }
+
+    private fun stripHrRenameSuffix(value: String): String =
+        if (value.contains("\$hr")) hrRenameSuffixRegex.replace(value, "") else value
+
     private fun normalizeMethodInstructions(
         cls: DetailedClass,
         method: ParsedMethod,
-        expandIndy: Boolean = false
+        expandIndy: Boolean = false,
+        normalizeGroupKeys: Boolean = false,
+        stripHrRenames: Boolean = false
     ): String {
         val code = method.codeBytes ?: return ""
         val insns = walkBytecode(cls, code)
         val methodsByKey = cls.methods.associateBy { it.name to it.descriptor }
         val callerKey = method.name to method.descriptor
-        return insns.indices.joinToString(";") { idx ->
-            if (isComposeSourceInfoLdc(cls, insns, idx)) {
-                "LDC:COMPOSE_SOURCE_INFO"
-            } else {
-                formatInsnSignature(
-                    cls = cls,
-                    insn = insns[idx],
-                    methodsByKey = methodsByKey,
-                    expandIndy = expandIndy,
-                    callerKey = callerKey
-                )
+        val groupKeyTokenByIdx = if (normalizeGroupKeys) {
+            findComposeGroupKeySites(cls, insns).withIndex().associate { (pos, site) ->
+                site.insnIndex to "GROUP_KEY:${site.callKind}:$pos"
             }
+        } else {
+            emptyMap()
+        }
+        return insns.indices.joinToString(";") { idx ->
+            groupKeyTokenByIdx[idx]
+                ?: if (isComposeSourceInfoLdc(cls, insns, idx)) {
+                    "LDC:COMPOSE_SOURCE_INFO"
+                } else {
+                    formatInsnSignature(
+                        cls = cls,
+                        insn = insns[idx],
+                        methodsByKey = methodsByKey,
+                        expandIndy = expandIndy,
+                        callerKey = callerKey,
+                        normalizeGroupKeys = normalizeGroupKeys,
+                        stripHrRenames = stripHrRenames
+                    )
+                }
         }
     }
 
@@ -1946,11 +2248,15 @@ internal object ClassBytecodeAnalyzer {
                 }
             }
             // traceEventStart(int key, int dirty1, int dirty2, String info)
-            val afterFour = insns.getOrNull(idx + 4)
-            if (afterFour != null && afterFour.opcode == 0xB8) {
-                val ref = cls.resolveMemberRef(afterFour.operand)
-                if (ref != null && ref.first == COMPOSER_KT_OWNER && ref.second == "traceEventStart") {
-                    return true
+            val lookaheadEnd = minOf(insns.size - 1, idx + 6)
+            for (ahead in (idx + 2)..lookaheadEnd) {
+                val candidate = insns[ahead]
+                if (candidate.opcode == 0xB8) {
+                    val ref = cls.resolveMemberRef(candidate.operand)
+                    if (ref != null && ref.first == COMPOSER_KT_OWNER && ref.second == "traceEventStart") {
+                        return true
+                    }
+                    break
                 }
             }
         }
@@ -1962,7 +2268,9 @@ internal object ClassBytecodeAnalyzer {
         insn: BytecodeInsn,
         methodsByKey: Map<Pair<String, String>, ParsedMethod>,
         expandIndy: Boolean = true,
-        callerKey: Pair<String, String>? = null
+        callerKey: Pair<String, String>? = null,
+        normalizeGroupKeys: Boolean = false,
+        stripHrRenames: Boolean = false
     ): String {
         if (insn.intConstant != null) {
             return "INT:${insn.intConstant}"
@@ -1972,12 +2280,14 @@ internal object ClassBytecodeAnalyzer {
                 val constVal = cls.constValByCp[insn.operand]
                     ?: cls.resolveClassName(insn.operand).takeIf { it.isNotEmpty() }
                     ?: insn.operand.toString()
-                "LDC:$constVal"
+                "LDC:${if (stripHrRenames) stripHrRenameSuffix(constVal) else constVal}"
             }
             in 0xB2..0xB9 -> { // getstatic..invokeinterface
                 val ref = cls.resolveMemberRef(insn.operand)
                 if (ref != null) {
-                    val base = "REF_${insn.opcode}:${ref.first}.${ref.second}:${ref.third}"
+                    val owner = if (stripHrRenames) stripHrRenameSuffix(ref.first) else ref.first
+                    val desc = if (stripHrRenames) stripHrRenameSuffix(ref.third) else ref.third
+                    val base = "REF_${insn.opcode}:$owner.${ref.second}:$desc"
                     val isSelfCall = callerKey != null &&
                         ref.second == callerKey.first &&
                         ref.third == callerKey.second
@@ -1986,7 +2296,14 @@ internal object ClassBytecodeAnalyzer {
                     ) {
                         val targetMethod = methodsByKey[ref.second to ref.third]
                         if (targetMethod != null && !isComposableMethod(cls, targetMethod)) {
-                            "$base[${normalizeMethodInstructions(cls, targetMethod, expandIndy = false)}]"
+                            val nested = normalizeMethodInstructions(
+                                cls = cls,
+                                method = targetMethod,
+                                expandIndy = false,
+                                normalizeGroupKeys = normalizeGroupKeys,
+                                stripHrRenames = stripHrRenames
+                            )
+                            "$base[$nested]"
                         } else {
                             base
                         }
@@ -2001,21 +2318,34 @@ internal object ClassBytecodeAnalyzer {
                 val indy = cls.invokeDynamicByCp[insn.operand]
                 val nat = indy?.let { cls.nameAndTypeByCp[it.second] }
                 val name = nat?.let { cls.utf8Pool[it.first] }.orEmpty()
-                val desc = nat?.let { cls.utf8Pool[it.second] }.orEmpty()
+                val rawDesc = nat?.let { cls.utf8Pool[it.second] }.orEmpty()
+                val desc = if (stripHrRenames) stripHrRenameSuffix(rawDesc) else rawDesc
                 val target = indy?.let { cls.bootstrapTargets[it.first] }
                 val targetSig = if (expandIndy && target != null) {
-                    methodsByKey[target]?.let { normalizeMethodInstructions(cls, it, expandIndy = false) }.orEmpty()
+                    methodsByKey[target]?.let {
+                        normalizeMethodInstructions(
+                            cls = cls,
+                            method = it,
+                            expandIndy = false,
+                            normalizeGroupKeys = normalizeGroupKeys,
+                            stripHrRenames = stripHrRenames
+                        )
+                    }.orEmpty()
                 } else {
                     target?.toString().orEmpty()
                 }
-                val bsmArgs = indy?.let { cls.bootstrapArgsSummary[it.first] }.orEmpty()
+                val rawBsmArgs = indy?.let { cls.bootstrapArgsSummary[it.first] }.orEmpty()
+                val bsmArgs = if (stripHrRenames) stripHrRenameSuffix(rawBsmArgs) else rawBsmArgs
                 "INDY:$name:$desc[$targetSig|$bsmArgs]"
             }
             0xBB, 0xBD, 0xC0, 0xC1 -> { // new, anewarray, checkcast, instanceof
-                "TYPE_${insn.opcode}:${cls.resolveClassName(insn.operand)}"
+                val rawType = cls.resolveClassName(insn.operand)
+                "TYPE_${insn.opcode}:${if (stripHrRenames) stripHrRenameSuffix(rawType) else rawType}"
             }
             0xC5 -> { // multianewarray
-                "TYPE_197:${cls.resolveClassName(insn.operand and U16_MASK)}:${insn.operand ushr 16}"
+                val rawType = cls.resolveClassName(insn.operand and U16_MASK)
+                val cleanType = if (stripHrRenames) stripHrRenameSuffix(rawType) else rawType
+                "TYPE_197:$cleanType:${insn.operand ushr 16}"
             }
             else -> "OP_${insn.opcode}:${insn.operand}"
         }
@@ -2187,6 +2517,7 @@ internal object ClassBytecodeAnalyzer {
         val utf8Pool = HashMap<Int, String>()
         val classNameIdxByCp = HashMap<Int, Int>()
         val classNameOffsetByCp = HashMap<Int, Int>()
+        val intConstOffsetByCp = HashMap<Int, Int>()
         val rawConstByCp = HashMap<Int, Any>()
         val stringUtf8IdxByCp = HashMap<Int, Int>()
         val methodTypeDescIdxByCp = HashMap<Int, Int>()
@@ -2216,6 +2547,7 @@ internal object ClassBytecodeAnalyzer {
                     slot += 1
                 }
                 CP_TAG_INTEGER -> {
+                    intConstOffsetByCp[slot] = buf.position()
                     rawConstByCp[slot] = buf.int
                     slot += 1
                 }
@@ -2479,6 +2811,7 @@ internal object ClassBytecodeAnalyzer {
             utf8Pool = utf8Pool,
             classNameIdxByCp = classNameIdxByCp,
             classNameOffsetByCp = classNameOffsetByCp,
+            intConstOffsetByCp = intConstOffsetByCp,
             constValByCp = constValByCp,
             memberRefByCp = memberRefByCp,
             nameAndTypeByCp = nameAndTypeByCp,

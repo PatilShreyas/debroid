@@ -862,7 +862,7 @@ class HotReloadSession(
         val appMatch = parsedFrames.firstOrNull { (className, _, _) ->
             frameworkPrefixes.none { className.startsWith(it) }
         }
-        return (appMatch ?: parsedFrames.first()).third
+        return appMatch?.third?.replace(Regex("\\\$hr\\d+"), "")
     }
 
     private fun handleFallback(

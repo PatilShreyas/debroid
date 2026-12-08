@@ -59,6 +59,9 @@ class IncrementalDexCompiler(
         mutableMapOf<String, MutableMap<String, List<Pair<String, String>>>>()
     private val activeClassRenamesByModule =
         mutableMapOf<String, MutableMap<String, String>>()
+    private val runningGroupKeyBytesByClass = mutableMapOf<String, ByteArray>()
+    private val runningSyntheticsByOwner = mutableMapOf<String, List<DexSyntheticRewriter.SyntheticProfile>>()
+    private val pendingUpdatedSyntheticsByOwner = LinkedHashMap<String, List<DexSyntheticRewriter.SyntheticProfile>>()
     private val syntheticCountByOwnerClass = mutableMapOf<String, Int>()
     private val pendingDevicePatchEntries = mutableListOf<DevicePatchStore.AppliedPatchEntry>()
     private val rejectedD8Flags = mutableSetOf<String>()
@@ -129,6 +132,9 @@ class IncrementalDexCompiler(
         knownModulesByPath.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        runningGroupKeyBytesByClass.clear()
+        runningSyntheticsByOwner.clear()
+        pendingUpdatedSyntheticsByOwner.clear()
         syntheticCountByOwnerClass.clear()
         pendingDevicePatchEntries.clear()
         lastFreshPatchDirsByModule = emptyMap()
@@ -174,6 +180,10 @@ class IncrementalDexCompiler(
     }
 
     fun commitAppliedPatchesToDeviceStore() {
+        if (pendingUpdatedSyntheticsByOwner.isNotEmpty()) {
+            runningSyntheticsByOwner.putAll(pendingUpdatedSyntheticsByOwner)
+            pendingUpdatedSyntheticsByOwner.clear()
+        }
         val entries = pendingDevicePatchEntries.toList()
         pendingDevicePatchEntries.clear()
         if (entries.isEmpty()) return
@@ -317,6 +327,9 @@ class IncrementalDexCompiler(
         cumulativeStubsByModule.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        runningGroupKeyBytesByClass.clear()
+        runningSyntheticsByOwner.clear()
+        pendingUpdatedSyntheticsByOwner.clear()
         syntheticCountByOwnerClass.clear()
         pendingDevicePatchEntries.clear()
         lastFreshPatchDirsByModule = emptyMap()
@@ -1468,25 +1481,39 @@ class IncrementalDexCompiler(
                 return null
             }
         }
-        state.updatedBytesMap[className] = hiltCurrentBytes
-
-        if (hiltPrevBytes != null &&
-            !ClassBytecodeAnalyzer.hasExecutableBytecodeChange(hiltPrevBytes, hiltCurrentBytes)
-        ) {
-            return null
+        if (hiltPrevBytes != null) {
+            val changeKind = ClassBytecodeAnalyzer.classifyExecutableChange(hiltPrevBytes, hiltCurrentBytes)
+            if (changeKind != ClassBytecodeAnalyzer.ExecutableChangeKind.CHANGED) {
+                state.updatedBytesMap[className] = hiltCurrentBytes
+                if (changeKind == ClassBytecodeAnalyzer.ExecutableChangeKind.GROUP_KEYS_ONLY) {
+                    runningGroupKeyBytesByClass.putIfAbsent(className, hiltPrevBytes)
+                    verboseLogger?.log("dropped $className (group keys only)")
+                } else if (changeKind == ClassBytecodeAnalyzer.ExecutableChangeKind.LINES_ONLY) {
+                    verboseLogger?.log("dropped $className (lines only)")
+                }
+                return null
+            }
         }
+
+        val runningKeyBaseline = runningGroupKeyBytesByClass.remove(className) ?: hiltPrevBytes
+        val effectiveCurrentBytes = if (runningKeyBaseline != null) {
+            ClassBytecodeAnalyzer.restoreRunningComposeGroupKeys(runningKeyBaseline, hiltCurrentBytes)
+        } else {
+            hiltCurrentBytes
+        }
+        state.updatedBytesMap[className] = effectiveCurrentBytes
 
         val crossModuleChange = state.previousMeta.isNotEmpty() &&
             (
                 state.anyInterfaceCrossModuleChange ||
-                    ClassBytecodeAnalyzer.hasCrossModuleVisibleChange(hiltPrevBytes, hiltCurrentBytes)
+                    ClassBytecodeAnalyzer.hasCrossModuleVisibleChange(hiltPrevBytes, effectiveCurrentBytes)
                 )
         val rememberDiff = if (hiltPrevBytes != null) {
-            ClassBytecodeAnalyzer.analyzeComposeRememberChanges(hiltPrevBytes, hiltCurrentBytes)
+            ClassBytecodeAnalyzer.analyzeComposeRememberChanges(runningKeyBaseline, effectiveCurrentBytes)
         } else {
             ClassBytecodeAnalyzer.ComposeRememberDiff()
         }
-        val staticDiff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(hiltPrevBytes, hiltCurrentBytes)
+        val staticDiff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(runningKeyBaseline, effectiveCurrentBytes)
         val preD8Baseline = resolvePreD8BaselineMembers(modulePath, className, hiltPrevBytes)
         val preMergedBytes = if (preD8Baseline != null) {
             val merged = AdditiveClassMerger.mergeWithKnownStubs(staticDiff.patchedClassBytes, preD8Baseline)
@@ -1509,7 +1536,7 @@ class IncrementalDexCompiler(
             className = className,
             originalFile = classFile,
             previousClassBytes = hiltPrevBytes,
-            unpatchedCurrentBytes = hiltCurrentBytes,
+            unpatchedCurrentBytes = effectiveCurrentBytes,
             mergedBytes = preMergedBytes,
             hasCrossModuleChange = crossModuleChange,
             reinitClinit = staticDiff.reinitClinit,
@@ -1615,6 +1642,7 @@ class IncrementalDexCompiler(
         stagingDir.deleteRecursively()
         stagingDir.mkdirs()
         pendingDevicePatchEntries.clear()
+        pendingUpdatedSyntheticsByOwner.clear()
 
         val d8 = d8PathProvider()
         val baseFlags = d8BaseFlags()
@@ -1663,7 +1691,6 @@ class IncrementalDexCompiler(
             .toList()
 
         var fallbackCombinedDex: File? = null
-        var addedSyntheticsCount = 0
         val entryByClassName = modifiedClasses.associateBy { it.className }
 
         if (perClassDexFiles.isNotEmpty()) {
@@ -1685,7 +1712,14 @@ class IncrementalDexCompiler(
             }
 
             val rewriteResult = try {
-                DexSyntheticRewriter.rewriteBatch(rawDexByClass, generation)
+                DexSyntheticRewriter.rewriteBatch(
+                    dexBytesByRawClass = rawDexByClass,
+                    generation = generation,
+                    runningSyntheticsProvider = { owner ->
+                        resolveRunningSyntheticsForOwner(owner, entryByClassName[owner]?.modulePath)
+                    },
+                    logger = verboseLogger
+                )
             } catch (e: Exception) {
                 return CompilationOutcome.ToolError(
                     code = "DEX_FAILED",
@@ -1695,18 +1729,14 @@ class IncrementalDexCompiler(
                 )
             }
 
-            for ((owner, currentSynthCount) in rewriteResult.syntheticCountByOwner) {
-                val prevCount = resolvePreviousSyntheticCount(owner, entryByClassName[owner])
-                if (prevCount != null && currentSynthCount > prevCount) {
-                    addedSyntheticsCount += (currentSynthCount - prevCount)
-                }
-                syntheticCountByOwnerClass[owner] = currentSynthCount
-            }
+            pendingUpdatedSyntheticsByOwner.putAll(rewriteResult.updatedProfilesByOwner)
+            syntheticCountByOwnerClass.putAll(rewriteResult.syntheticCountByOwner)
 
             for ((rawDexClassName, rewrittenBytes) in rewriteResult.rewrittenDexByRawClass) {
                 val matchingEntry = entryByClassName[rawDexClassName]
                 val finalClassName = rewriteResult.finalClassNameByRawClass[rawDexClassName] ?: rawDexClassName
-                val isD8Synth = rawDexClassName in rewriteResult.synthesizedRawClasses
+                val isAddedSynth = rawDexClassName in rewriteResult.addedSyntheticRawClasses
+                val isRedefinedSynth = rawDexClassName in rewriteResult.redefinedSyntheticRawClasses
                 val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
                 targetDex.writeBytes(rewrittenBytes)
                 if (matchingEntry != null) {
@@ -1717,6 +1747,18 @@ class IncrementalDexCompiler(
                             classBytes = matchingEntry.unpatchedCurrentBytes,
                             dexBytes = rawDexByClass[rawDexClassName],
                             syntheticCount = rewriteResult.syntheticCountByOwner[rawDexClassName]
+                        )
+                    )
+                } else if (isAddedSynth || isRedefinedSynth) {
+                    val owner = DexSyntheticRewriter.extractSyntheticOwner(finalClassName)
+                    val ownerModule = entryByClassName[owner]?.modulePath ?: ":app"
+                    pendingDevicePatchEntries.add(
+                        DevicePatchStore.AppliedPatchEntry(
+                            modulePath = ownerModule,
+                            className = finalClassName,
+                            classBytes = null,
+                            dexBytes = rewrittenBytes,
+                            syntheticOwnerClassName = owner
                         )
                     )
                 }
@@ -1730,7 +1772,7 @@ class IncrementalDexCompiler(
                         changedScopeKeys = matchingEntry?.changedScopeKeys.orEmpty(),
                         invalidateAllClassScopes = matchingEntry?.invalidateAllClassScopes ?: false,
                         staticFieldUpdates = matchingEntry?.staticFieldUpdates.orEmpty(),
-                        isD8Synthetic = isD8Synth
+                        isD8Synthetic = isAddedSynth
                     )
                 )
             }
@@ -1787,23 +1829,54 @@ class IncrementalDexCompiler(
         return CompilationOutcome.Success(
             classPayloads = orderedPayloads,
             combinedDexFile = fallbackCombinedDex,
-            addedSyntheticsCount = addedSyntheticsCount
+            addedSyntheticsCount = 0
         )
     }
 
-    private fun resolvePreviousSyntheticCount(ownerClassName: String, entry: ModifiedClassEntry?): Int? {
-        syntheticCountByOwnerClass[ownerClassName]?.let { return it }
-        val prefix = "$ownerClassName\$\$ExternalSynthetic"
-        val modPath = entry?.modulePath
-        if (modPath != null) {
-            val fromArchive = baselineDexFilesByModule[modPath]?.keys?.count { it.startsWith(prefix) } ?: 0
-            if (fromArchive > 0) return fromArchive
+    private fun resolveRunningSyntheticsForOwner(
+        ownerBinaryName: String,
+        modulePath: String?
+    ): List<DexSyntheticRewriter.SyntheticProfile> {
+        runningSyntheticsByOwner[ownerBinaryName]?.let { return it }
+        val byDesc = LinkedHashMap<String, DexSyntheticRewriter.SyntheticProfile>()
+        val prefix = "$ownerBinaryName\$\$ExternalSynthetic"
+
+        if (modulePath != null) {
+            baselineDexFilesByModule[modulePath]?.forEach { (clsName, file) ->
+                if (clsName.startsWith(prefix) && file.isFile) {
+                    runCatching { file.readBytes() }.getOrNull()?.let { bytes ->
+                        DexSyntheticRewriter.extractSyntheticProfilesFromDex(bytes, ownerBinaryName)
+                            .forEach { byDesc[it.descriptor] = it }
+                    }
+                }
+            }
         }
-        if (appDexDescriptorsIndexed) {
-            val fromMerged = appClassToDexFile.keys.count { it.startsWith(prefix) }
-            if (fromMerged > 0) return fromMerged
+
+        if (byDesc.isEmpty()) {
+            ensureAppMergedDexIndexed()
+            ensureAppDexDescriptorsIndexed()
+            val candidateDexFiles = LinkedHashSet<File>()
+            for ((clsName, dexFile) in appClassToDexFile) {
+                if (clsName.startsWith(prefix)) {
+                    candidateDexFiles.add(dexFile)
+                }
+            }
+            for (dexFile in candidateDexFiles) {
+                runCatching { dexFile.readBytes() }.getOrNull()?.let { bytes ->
+                    DexSyntheticRewriter.extractSyntheticProfilesFromDex(bytes, ownerBinaryName)
+                        .forEach { byDesc[it.descriptor] = it }
+                }
+            }
         }
-        return null
+
+        devicePatchStore?.loadSyntheticDexBytesForOwner(ownerBinaryName)?.values?.forEach { bytes ->
+            DexSyntheticRewriter.extractSyntheticProfilesFromDex(bytes, ownerBinaryName)
+                .forEach { byDesc[it.descriptor] = it }
+        }
+
+        val list = byDesc.values.toList()
+        runningSyntheticsByOwner[ownerBinaryName] = list
+        return list
     }
 
     private fun prepareInputClassFile(entry: ModifiedClassEntry, mergedInputsDir: File, index: Int): File {

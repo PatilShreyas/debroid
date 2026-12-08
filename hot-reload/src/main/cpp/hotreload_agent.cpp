@@ -148,17 +148,77 @@ bool matches_any_prefix(const char* cname, const std::vector<std::string>& prefi
     return false;
 }
 
+std::string strip_hr_suffix(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    size_t i = 0;
+    while (i < input.size()) {
+        if (i + 3 < input.size() &&
+            input[i] == '$' &&
+            input[i + 1] == 'h' &&
+            input[i + 2] == 'r' &&
+            input[i + 3] >= '0' && input[i + 3] <= '9') {
+            i += 3;
+            while (i < input.size() && input[i] >= '0' && input[i] <= '9') {
+                i++;
+            }
+        } else {
+            out.push_back(input[i]);
+            i++;
+        }
+    }
+    return out;
+}
+
 bool is_framework_class_name(const char* cname) {
     if (!cname) return true;
     return (strncmp(cname, "androidx.", 9) == 0) ||
            (strncmp(cname, "android.", 8) == 0) ||
            (strncmp(cname, "java.", 5) == 0) ||
            (strncmp(cname, "javax.", 6) == 0) ||
+           (strncmp(cname, "jdk.", 4) == 0) ||
            (strncmp(cname, "kotlin.", 7) == 0) ||
            (strncmp(cname, "kotlinx.", 8) == 0) ||
            (strncmp(cname, "dalvik.", 7) == 0) ||
            (strncmp(cname, "com.android.", 12) == 0) ||
+           (strncmp(cname, "com.google.android.material.", 28) == 0) ||
+           (strncmp(cname, "org.jetbrains.", 14) == 0) ||
            (strncmp(cname, "sun.", 4) == 0);
+}
+
+bool is_compose_framework_file(const std::string& fname) {
+    return fname == "Composer.kt" ||
+           fname == "ComposableLambda.kt" ||
+           fname == "ComposableLambda.jvm.kt" ||
+           fname == "Recomposer.kt" ||
+           fname == "Composition.kt" ||
+           fname == "SlotTable.kt" ||
+           fname == "Unknown Source";
+}
+
+std::string extract_app_location_from_diagnostic_msg(const std::string& msg) {
+    // Parse Compose DiagnosticComposeException lines such as:
+    //   at CatalogScreen (CatalogScreen.kt:47)
+    std::istringstream iss(msg);
+    std::string line;
+    while (std::getline(iss, line)) {
+        size_t open_p = line.rfind('(');
+        size_t close_p = (open_p != std::string::npos) ? line.find(')', open_p + 1) : std::string::npos;
+        if (open_p == std::string::npos || close_p == std::string::npos || close_p <= open_p + 1) continue;
+        std::string inside = line.substr(open_p + 1, close_p - open_p - 1);
+        size_t colon = inside.rfind(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 >= inside.size()) continue;
+        std::string fname = strip_hr_suffix(inside.substr(0, colon));
+        std::string line_str = inside.substr(colon + 1);
+        bool all_digits = !line_str.empty();
+        for (char c : line_str) {
+            if (c < '0' || c > '9') { all_digits = false; break; }
+        }
+        if (all_digits && !is_compose_framework_file(fname)) {
+            return fname + ":" + line_str;
+        }
+    }
+    return "";
 }
 
 std::string sanitize_single_line(const std::string& raw) {
@@ -215,6 +275,7 @@ std::string format_java_throwable(
     }
 
     jmethodID get_cause_mid = env->GetMethodID(throwable_cls, "getCause", "()Ljava/lang/Throwable;");
+    jmethodID get_suppressed_mid = env->GetMethodID(throwable_cls, "getSuppressed", "()[Ljava/lang/Throwable;");
     jmethodID get_msg_mid = env->GetMethodID(throwable_cls, "getMessage", "()Ljava/lang/String;");
     jmethodID get_stack_mid = env->GetMethodID(throwable_cls, "getStackTrace", "()[Ljava/lang/StackTraceElement;");
     jmethodID get_simple_name_mid = env->GetMethodID(class_cls, "getSimpleName", "()Ljava/lang/String;");
@@ -224,22 +285,66 @@ std::string format_java_throwable(
     jmethodID ste_line_mid = env->GetMethodID(ste_cls, "getLineNumber", "()I");
     if (env->ExceptionCheck()) env->ExceptionClear();
 
-    jthrowable current = static_cast<jthrowable>(env->NewLocalRef(throwable));
-    for (int depth = 0; depth < 4 && get_cause_mid && current; depth++) {
-        jthrowable cause = static_cast<jthrowable>(env->CallObjectMethod(current, get_cause_mid));
+    // Collect full cause chain + suppressed throwables (BFS, deduped, bounded at 16)
+    std::vector<jthrowable> chain_throwables;
+    std::vector<jthrowable> suppressed_throwables;
+    auto already_seen = [&](jthrowable candidate) -> bool {
+        for (jthrowable t : chain_throwables) {
+            if (env->IsSameObject(t, candidate)) return true;
+        }
+        for (jthrowable t : suppressed_throwables) {
+            if (env->IsSameObject(t, candidate)) return true;
+        }
+        return false;
+    };
+
+    jthrowable cursor = static_cast<jthrowable>(env->NewLocalRef(throwable));
+    while (cursor && chain_throwables.size() < 8) {
+        chain_throwables.push_back(cursor);
+        if (!get_cause_mid) break;
+        jthrowable cause = static_cast<jthrowable>(env->CallObjectMethod(cursor, get_cause_mid));
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             cause = nullptr;
         }
-        if (!cause || env->IsSameObject(cause, current)) {
+        if (!cause || already_seen(cause)) {
             if (cause) env->DeleteLocalRef(cause);
             break;
         }
-        env->DeleteLocalRef(current);
-        current = cause;
+        cursor = cause;
     }
 
-    jclass exc_cls = env->GetObjectClass(current);
+    // Gather suppressed throwables across the entire cause chain (e.g., Compose DiagnosticComposeException)
+    if (get_suppressed_mid) {
+        size_t total_cap = 16;
+        for (size_t idx = 0; idx < chain_throwables.size() && (chain_throwables.size() + suppressed_throwables.size()) < total_cap; idx++) {
+            jobjectArray sup_arr = static_cast<jobjectArray>(env->CallObjectMethod(chain_throwables[idx], get_suppressed_mid));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                sup_arr = nullptr;
+            }
+            if (sup_arr) {
+                jsize s_len = env->GetArrayLength(sup_arr);
+                for (jsize s = 0; s < s_len && (chain_throwables.size() + suppressed_throwables.size()) < total_cap; s++) {
+                    jthrowable sup = static_cast<jthrowable>(env->GetObjectArrayElement(sup_arr, s));
+                    if (env->ExceptionCheck() || !sup) {
+                        env->ExceptionClear();
+                        continue;
+                    }
+                    if (!already_seen(sup)) {
+                        suppressed_throwables.push_back(sup);
+                    } else {
+                        env->DeleteLocalRef(sup);
+                    }
+                }
+                env->DeleteLocalRef(sup_arr);
+            }
+        }
+    }
+
+    // Use the deepest cause in the primary cause chain for the exception class & message
+    jthrowable primary = chain_throwables.back();
+    jclass exc_cls = env->GetObjectClass(primary);
     std::string exc_name;
     if (exc_cls) {
         if (get_simple_name_mid) {
@@ -274,7 +379,7 @@ std::string format_java_throwable(
 
     std::string exc_msg;
     if (get_msg_mid) {
-        jstring jmsg = static_cast<jstring>(env->CallObjectMethod(current, get_msg_mid));
+        jstring jmsg = static_cast<jstring>(env->CallObjectMethod(primary, get_msg_mid));
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             jmsg = nullptr;
@@ -285,65 +390,96 @@ std::string format_java_throwable(
         }
     }
 
+    // Search throwables in priority order: deepest cause -> outer causes -> suppressed throwables
+    std::vector<jthrowable> search_order;
+    for (auto it = chain_throwables.rbegin(); it != chain_throwables.rend(); ++it) {
+        search_order.push_back(*it);
+    }
+    for (jthrowable sup : suppressed_throwables) {
+        search_order.push_back(sup);
+    }
+
     std::string best_redefined_loc;
     std::string best_app_loc;
-    std::string fallback_loc;
+    std::string diagnostic_loc;
 
     if (get_stack_mid && ste_class_mid && ste_file_mid && ste_line_mid) {
-        jobjectArray frames = static_cast<jobjectArray>(env->CallObjectMethod(current, get_stack_mid));
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            frames = nullptr;
-        }
-        if (frames) {
-            jsize len = env->GetArrayLength(frames);
-            for (jsize i = 0; i < len; i++) {
-                jobject frame = env->GetObjectArrayElement(frames, i);
-                if (env->ExceptionCheck() || !frame) {
-                    env->ExceptionClear();
-                    continue;
-                }
-                jstring jcname = static_cast<jstring>(env->CallObjectMethod(frame, ste_class_mid));
-                if (env->ExceptionCheck()) { env->ExceptionClear(); jcname = nullptr; }
-                jstring jfname = static_cast<jstring>(env->CallObjectMethod(frame, ste_file_mid));
-                if (env->ExceptionCheck()) { env->ExceptionClear(); jfname = nullptr; }
-                jint line = env->CallIntMethod(frame, ste_line_mid);
-                if (env->ExceptionCheck()) { env->ExceptionClear(); line = -1; }
-
-                std::string cname = jstring_to_std_string(env, jcname);
-                std::string fname = jstring_to_std_string(env, jfname);
-                if (jcname) env->DeleteLocalRef(jcname);
-                if (jfname) env->DeleteLocalRef(jfname);
-                env->DeleteLocalRef(frame);
-
-                if (!fname.empty() && line > 0) {
-                    std::string loc = fname + ":" + std::to_string(line);
-                    if (fallback_loc.empty()) {
-                        fallback_loc = loc;
-                    }
-                    if (!redefined_prefixes.empty() &&
-                        matches_any_prefix(cname.c_str(), redefined_prefixes) &&
-                        best_redefined_loc.empty()) {
-                        best_redefined_loc = loc;
-                        break;
-                    }
-                    if (!is_framework_class_name(cname.c_str()) && best_app_loc.empty()) {
-                        best_app_loc = loc;
-                    }
-                }
+        for (jthrowable cand : search_order) {
+            jobjectArray frames = static_cast<jobjectArray>(env->CallObjectMethod(cand, get_stack_mid));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                frames = nullptr;
             }
-            env->DeleteLocalRef(frames);
+            if (frames) {
+                jsize len = env->GetArrayLength(frames);
+                for (jsize i = 0; i < len; i++) {
+                    jobject frame = env->GetObjectArrayElement(frames, i);
+                    if (env->ExceptionCheck() || !frame) {
+                        env->ExceptionClear();
+                        continue;
+                    }
+                    jstring jcname = static_cast<jstring>(env->CallObjectMethod(frame, ste_class_mid));
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); jcname = nullptr; }
+                    jstring jfname = static_cast<jstring>(env->CallObjectMethod(frame, ste_file_mid));
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); jfname = nullptr; }
+                    jint line = env->CallIntMethod(frame, ste_line_mid);
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); line = -1; }
+
+                    std::string cname = strip_hr_suffix(jstring_to_std_string(env, jcname));
+                    std::string fname = strip_hr_suffix(jstring_to_std_string(env, jfname));
+                    if (jcname) env->DeleteLocalRef(jcname);
+                    if (jfname) env->DeleteLocalRef(jfname);
+                    env->DeleteLocalRef(frame);
+
+                    if (!fname.empty() && line > 0 && !is_compose_framework_file(fname)) {
+                        std::string loc = fname + ":" + std::to_string(line);
+                        if (!redefined_prefixes.empty() &&
+                            matches_any_prefix(cname.c_str(), redefined_prefixes) &&
+                            best_redefined_loc.empty()) {
+                            best_redefined_loc = loc;
+                            break;
+                        }
+                        if (!is_framework_class_name(cname.c_str()) && best_app_loc.empty()) {
+                            best_app_loc = loc;
+                        }
+                    }
+                }
+                env->DeleteLocalRef(frames);
+            }
+            if (!best_redefined_loc.empty()) break;
         }
     }
 
-    env->DeleteLocalRef(current);
+    // Fallback for Compose DiagnosticComposeException whose trace is stored in getMessage()
+    if (best_redefined_loc.empty() && best_app_loc.empty() && get_msg_mid) {
+        for (jthrowable sup : suppressed_throwables) {
+            jstring jmsg = static_cast<jstring>(env->CallObjectMethod(sup, get_msg_mid));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                jmsg = nullptr;
+            }
+            if (jmsg) {
+                std::string raw_sup = jstring_to_std_string(env, jmsg);
+                env->DeleteLocalRef(jmsg);
+                std::string parsed = extract_app_location_from_diagnostic_msg(raw_sup);
+                if (!parsed.empty()) {
+                    diagnostic_loc = parsed;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (jthrowable t : chain_throwables) env->DeleteLocalRef(t);
+    for (jthrowable t : suppressed_throwables) env->DeleteLocalRef(t);
     env->DeleteLocalRef(throwable_cls);
     env->DeleteLocalRef(class_cls);
     env->DeleteLocalRef(ste_cls);
 
+    // Never fall back to a framework frame; omit location if no app frame exists.
     std::string chosen_loc = !best_redefined_loc.empty()
         ? best_redefined_loc
-        : (!best_app_loc.empty() ? best_app_loc : fallback_loc);
+        : (!best_app_loc.empty() ? best_app_loc : diagnostic_loc);
 
     std::string formatted = exc_msg.empty() ? exc_name : (exc_name + ": " + exc_msg);
     if (!chosen_loc.empty()) {
@@ -857,8 +993,9 @@ int clear_stale_lambda_slots(
             jint g_size = g_ptr[g * 5 + 3];
             bool is_node_group = (key == 125 || (info & 0x40000000) != 0);
 
-            // Never bash the restart scope group itself so Compose keeps its anchor and re-invokes its block.
-            if (contains_int(reset_remember_scope_groups, g)) {
+            // Never bash any restart scope group itself so Compose keeps its RecomposeScopeImpl
+            // valid when endRestartGroup() runs.
+            if (contains_int(reset_remember_scope_groups, g) || contains_int(all_restart_scope_groups, g)) {
                 continue;
             }
 
@@ -2175,10 +2312,15 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
 
-    // Partition classes via ClassLoader.findLoadedClass
+    // Partition classes via ClassLoader.findLoadedClass (+ Class.forName(..., false) for existing unloaded APK classes)
     jclass cl_cls = env->FindClass("java/lang/ClassLoader");
+    jclass jclass_cls = env->FindClass("java/lang/Class");
     jmethodID find_loaded_class_mid = cl_cls ? env->GetMethodID(cl_cls, "findLoadedClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
     jmethodID load_class_mid = cl_cls ? env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+    jmethodID for_name_mid = jclass_cls
+        ? env->GetStaticMethodID(jclass_cls, "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;")
+        : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
 
     struct LoadedClassEntry {
         jclass klass;
@@ -2191,9 +2333,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
 
     for (const auto& payload : class_payloads) {
         if (payload.dex_path.empty()) {
-            if (!payload.is_d8_synthetic) {
-                new_classes_count++;
-            }
+            new_classes_count++;
             continue;
         }
         jclass loaded_cls = nullptr;
@@ -2204,20 +2344,28 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
                 env->ExceptionClear();
                 loaded_cls = nullptr;
             }
+            if (loaded_cls == nullptr && for_name_mid && jclass_cls) {
+                loaded_cls = static_cast<jclass>(
+                    env->CallStaticObjectMethod(jclass_cls, for_name_mid, jname, JNI_FALSE, class_loader)
+                );
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    loaded_cls = nullptr;
+                }
+            }
             env->DeleteLocalRef(jname);
         }
 
         if (loaded_cls != nullptr) {
             loaded_classes.push_back({loaded_cls, payload.binary_name, payload.dex_path});
         } else {
-            if (!payload.is_d8_synthetic) {
-                new_classes_count++;
-            }
+            new_classes_count++;
             if (!contains_str(new_dex_paths, payload.dex_path)) {
                 new_dex_paths.push_back(payload.dex_path);
             }
         }
     }
+    if (jclass_cls) env->DeleteLocalRef(jclass_cls);
     int total_added_count = new_classes_count + (added_synthetics_delta > 0 ? added_synthetics_delta : 0);
 
     // Add new classes dex path(s) to BaseDexClassLoader (supports per-class dex list or combined_dex)
@@ -2351,25 +2499,46 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     std::vector<std::string> statics_rerun_classes;
     std::string runtime_error;
 
-    // Re-run <clinit> on any redefined ComposableSingletons$ classes or classes with changed
-    // static field initializers so updated static fields hold fresh values.
+    // Include all patched classes (both redefined and newly added, mapped back to source names)
+    // in redefined_prefixes so stack trace attribution always prefers user code over framework frames.
+    for (const auto& payload : class_payloads) {
+        std::string clean_name = strip_hr_suffix(payload.binary_name);
+        if (!clean_name.empty() && !contains_str(redefined_prefixes, clean_name)) {
+            redefined_prefixes.push_back(clean_name);
+        }
+        size_t dollar_pos = clean_name.find('$');
+        if (dollar_pos != std::string::npos) {
+            std::string outer = clean_name.substr(0, dollar_pos);
+            if (!outer.empty() && !contains_str(redefined_prefixes, outer)) {
+                redefined_prefixes.push_back(outer);
+            }
+        }
+    }
+
+    // Re-run <clinit> ONLY for classes explicitly listed by the host in reinit_clinit=.
     for (auto& item : loaded_classes) {
-        redefined_prefixes.push_back(item.binary_name);
+        if (!contains_str(redefined_prefixes, item.binary_name)) {
+            redefined_prefixes.push_back(item.binary_name);
+        }
         size_t cs_pos = item.binary_name.find("ComposableSingletons$");
-        bool should_reinit = (cs_pos != std::string::npos) ||
-                             contains_str(reinit_clinit_classes, item.binary_name);
+        bool should_reinit = contains_str(reinit_clinit_classes, item.binary_name);
         if (cs_pos != std::string::npos) {
             has_composable_singleton_edit = true;
             std::string outer_prefix = item.binary_name.substr(0, cs_pos) +
                                        item.binary_name.substr(cs_pos + strlen("ComposableSingletons$"));
-            redefined_prefixes.push_back(outer_prefix);
+            if (!contains_str(redefined_prefixes, outer_prefix)) {
+                redefined_prefixes.push_back(outer_prefix);
+            }
             if (!contains_str(invalidate_all_scope_classes, outer_prefix)) {
                 invalidate_all_scope_classes.push_back(outer_prefix);
             }
         } else if (should_reinit) {
             size_t dollar_pos = item.binary_name.find('$');
             if (dollar_pos != std::string::npos) {
-                redefined_prefixes.push_back(item.binary_name.substr(0, dollar_pos));
+                std::string outer = item.binary_name.substr(0, dollar_pos);
+                if (!contains_str(redefined_prefixes, outer)) {
+                    redefined_prefixes.push_back(outer);
+                }
             }
         }
         if (should_reinit) {
