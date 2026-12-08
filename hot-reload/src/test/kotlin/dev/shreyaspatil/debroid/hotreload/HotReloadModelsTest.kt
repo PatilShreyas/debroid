@@ -35,12 +35,19 @@ class HotReloadModelsTest {
             redefinedCount = 2,
             newClassesCount = 1,
             uiRefresh = UiRefreshMode.COMPOSE_HOT_RELOAD,
-            durationMs = 840L
+            durationMs = 840L,
+            recomposedCount = 1,
+            stateResetCount = 0,
+            staticsRerunCount = 0
         )
         assertEquals(
-            "[RELOADED] mode=JVMTI_HOT_SWAP classes=2 new_classes=1 ui=COMPOSE_HOT_RELOAD duration=840ms",
+            "[RELOADED] mode=JVMTI_HOT_SWAP redefined=2 added=1 ui=COMPOSE_HOT_RELOAD " +
+                "recomposed=1 state_reset=0 statics_rerun=0 duration=840ms",
             reloaded.formatPlainText()
         )
+
+        val unchanged = HotReloadEvent.Unchanged(files = listOf("HomeScreen.kt"))
+        assertEquals("[UNCHANGED] files=[HomeScreen.kt]", unchanged.formatPlainText())
 
         val compileError = HotReloadEvent.CompileError(
             module = ":feature:home",
@@ -55,8 +62,19 @@ class HotReloadModelsTest {
             error = "IllegalStateException: Boom (HomeScreen.kt:45)"
         )
         assertEquals(
-            "[RUNTIME_ERROR] IllegalStateException: Boom (HomeScreen.kt:45)",
+            "[RUNTIME_ERROR] recovered IllegalStateException: Boom (HomeScreen.kt:45)",
             runtimeError.formatPlainText()
+        )
+
+        val crashedError = HotReloadEvent.RuntimeError(
+            error = "NullPointerException: dead (HomeScreen.kt:99)",
+            kind = RuntimeErrorKind.CRASHED,
+            willReapplyOnRelaunch = true
+        )
+        assertEquals(
+            "[RUNTIME_ERROR] crashed (watcher will reapply edits on relaunch) " +
+                "NullPointerException: dead (HomeScreen.kt:99)",
+            crashedError.formatPlainText()
         )
 
         val fallback = HotReloadEvent.FallbackReinstall(
@@ -112,7 +130,8 @@ class HotReloadModelsTest {
             )
         )
         assertEquals(
-            "[RELOADED] mode=JVMTI_HOT_SWAP classes=1 new_classes=0 ui=COMPOSE_HOT_RELOAD duration=1840ms " +
+            "[RELOADED] mode=JVMTI_HOT_SWAP redefined=1 added=0 ui=COMPOSE_HOT_RELOAD " +
+                "recomposed=0 state_reset=0 statics_rerun=0 duration=1840ms " +
                 "compile=620 dependents=0 diff=40 dex=310 push=380 apply=490",
             reloadedWithPhases.formatPlainText()
         )

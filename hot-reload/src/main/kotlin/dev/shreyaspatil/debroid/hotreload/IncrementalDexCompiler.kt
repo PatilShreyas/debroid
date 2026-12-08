@@ -8,13 +8,10 @@ import java.io.File
 import java.io.PrintStream
 import java.lang.reflect.InvocationTargetException
 import java.net.URLClassLoader
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.Adler32
 import java.util.zip.ZipFile
 
 @Suppress("TooManyFunctions", "LongParameterList", "LargeClass")
@@ -25,7 +22,9 @@ class IncrementalDexCompiler(
     private val d8PathProvider: () -> String = { findD8Executable() },
     gradleConfig: GradleExecutionConfig = GradleExecutionConfig(),
     private val deviceApkFallbackProvider: (() -> File?)? = null,
-    private val verboseLogger: HotReloadVerboseLogger? = null
+    private val verboseLogger: HotReloadVerboseLogger? = null,
+    private val devicePatchStore: DevicePatchStore? = null,
+    private val appInstallTimeProvider: (() -> String?)? = null
 ) {
     private var activeGradleConfig: GradleExecutionConfig = gradleConfig
     var dependentReloadingListener: ((HotReloadEvent.Reloading) -> Unit)? = null
@@ -42,12 +41,15 @@ class IncrementalDexCompiler(
     private val apkBaselineMetaByModule = mutableMapOf<String, Map<String, ClassFileMeta>>()
     private val apkBaselineBytesByModule = mutableMapOf<String, Map<String, ByteArray>>()
     private val sessionPatchDirsByModule = mutableMapOf<String, MutableList<File>>()
+    private var lastFreshPatchDirsByModule: Map<String, File> = emptyMap()
     private val dexBytesByModule = mutableMapOf<String, MutableMap<String, ByteArray>>()
     private val baselineDexFilesByModule = mutableMapOf<String, Map<String, File>>()
     private val baselineDexMembersByClassName = mutableMapOf<String, AdditiveClassMerger.DexClassMembers>()
-    private val appExtDexFiles = mutableListOf<File>()
+    private val appMergedDexFiles = mutableListOf<File>()
+    private val appClassToDexFile = mutableMapOf<String, File>()
     private val localApkFiles = mutableListOf<File>()
     private val negativeBaselineLookups = mutableSetOf<String>()
+    private var appDexDescriptorsIndexed = false
     private var deviceBaseApkIndexed = false
     private val moduleDirsByPath = mutableMapOf<String, File>()
     private val knownModulesByPath = LinkedHashMap<String, GradleModule>()
@@ -57,6 +59,9 @@ class IncrementalDexCompiler(
         mutableMapOf<String, MutableMap<String, List<Pair<String, String>>>>()
     private val activeClassRenamesByModule =
         mutableMapOf<String, MutableMap<String, String>>()
+    private val syntheticCountByOwnerClass = mutableMapOf<String, Int>()
+    private val pendingDevicePatchEntries = mutableListOf<DevicePatchStore.AppliedPatchEntry>()
+    private val rejectedD8Flags = mutableSetOf<String>()
     private val kspChangeDetector = KspChangeDetector()
     private var desugarD8Config: CoreLibraryDesugarResolver.DesugarD8Config? = null
     private var resolvedAppD8: AppD8Resolver.ResolvedAppD8? = null
@@ -70,24 +75,8 @@ class IncrementalDexCompiler(
         private const val D8_TIMEOUT_SECONDS = 30L
         private const val DEFAULT_MIN_API = 26
         private const val MIN_NO_CLASSPATH_API = 24
-        private const val MIN_VERBOSE_SYNTHETIC_D8_MAJOR = 37
-        private const val MIN_VERBOSE_R8_MAJOR_9 = 9
-        private const val MIN_VERBOSE_R8_MAJOR_8 = 8
-        private const val MIN_VERBOSE_R8_MINOR_3 = 3
-        private const val DEX_HEADER_MIN_BYTES = 32
-        private const val DEX_CHECKSUM_OFFSET = 8
-        private const val DEX_SIGNATURE_OFFSET = 12
-        private const val DEX_SIGNATURE_LENGTH = 20
-        private const val TOKEN_SHIFT_BITS = 8
-        private const val POSITIVE_LONG_MASK = 0x7FFFFFFFL
-        private const val BASE36_RADIX = 36
-        private const val LAMBDA_TOKEN_LENGTH = 3
-        private const val BACKPORT_TOKEN_LENGTH = 5
-        private const val DEFAULT_SYNTHETIC_MARKER = "\$\$ExternalSyntheticLambda"
-        private const val DEFAULT_BACKPORT_MARKER = "\$\$ExternalSyntheticBackport"
-        private const val R8_SYNTHESIZED_ANNOTATION = "Lcom/android/tools/r8/annotations/SynthesizedClass"
-        private const val R8_SYNTHESIZED_NEUTRALIZED = "Lcom/android/tools/r8/annotations/SynthesizedClas_"
         private val kotlincErrorRegex = Regex("""^\s*e:\s*(?:file://)?([^\s:]+):(\d+):(\d+)\s*(.+)""")
+        private val unknownD8OptionRegex = Regex("""Unknown option:\s*(\S+)""", RegexOption.IGNORE_CASE)
         private val taskNotFoundRegex = Regex(
             """Task\s+'([^']+)'\s+not found in (?:project|root project)\s+'([^']+)'""",
             RegexOption.IGNORE_CASE
@@ -130,16 +119,23 @@ class IncrementalDexCompiler(
         dexBytesByModule.clear()
         baselineDexFilesByModule.clear()
         baselineDexMembersByClassName.clear()
-        appExtDexFiles.clear()
+        appMergedDexFiles.clear()
+        appClassToDexFile.clear()
         localApkFiles.clear()
         negativeBaselineLookups.clear()
+        appDexDescriptorsIndexed = false
         deviceBaseApkIndexed = false
         cumulativeStubsByModule.clear()
         knownModulesByPath.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        syntheticCountByOwnerClass.clear()
+        pendingDevicePatchEntries.clear()
+        lastFreshPatchDirsByModule = emptyMap()
         clearSessionPatchDirectories(modules)
         appMergedDexIndexed = false
+
+        devicePatchStore?.syncWithInstalledApp(appInstallTimeProvider?.invoke(), verboseLogger)
 
         for (module in modules) {
             knownModulesByPath[module.gradlePath] = module
@@ -155,7 +151,12 @@ class IncrementalDexCompiler(
         val d8Path = d8PathProvider()
         desugarD8Config = CoreLibraryDesugarResolver.resolve(projectRoot, modules, ::resolveModuleVariant)
         resolvedAppD8 = if (commandRunner is DefaultCommandRunner) {
-            AppD8Resolver.resolve(modules, ::resolveModuleVariant, d8Path)
+            AppD8Resolver.resolve(
+                modules = modules,
+                resolveVariant = ::resolveModuleVariant,
+                fallbackD8Executable = d8Path,
+                deviceApkFallbackProvider = deviceApkFallbackProvider
+            )
         } else {
             null
         }
@@ -166,10 +167,17 @@ class IncrementalDexCompiler(
         }
         kspChangeDetector.snapshotModules(modules, ::resolveModuleVariant)
 
-        InProcessD8Runner.warmUpAsync(resolvedAppD8?.d8Jar, d8Path, d8BaseFlags(d8Path))
+        InProcessD8Runner.warmUpAsync(resolvedAppD8?.d8Jar, d8Path, d8BaseFlags())
         if (commandRunner is DefaultCommandRunner && hasGradleWrapper()) {
             warmUpAppKotlinCompilerAsync(modules)
         }
+    }
+
+    fun commitAppliedPatchesToDeviceStore() {
+        val entries = pendingDevicePatchEntries.toList()
+        pendingDevicePatchEntries.clear()
+        if (entries.isEmpty()) return
+        devicePatchStore?.saveAppliedPatches(entries, appInstallTimeProvider?.invoke())
     }
 
     private fun hasGradleWrapper(): Boolean =
@@ -236,9 +244,9 @@ class IncrementalDexCompiler(
     }
 
     private fun snapshotSingleModule(module: GradleModule) {
+        val t0 = System.currentTimeMillis()
         knownModulesByPath[module.gradlePath] = module
         moduleDirsByPath[module.gradlePath] = module.moduleDir
-        val modVariant = resolveModuleVariant(module)
         val files = scanModuleClassFiles(module)
         val metaMap = mutableMapOf<String, ClassFileMeta>()
         val bytesMap = mutableMapOf<String, ByteArray>()
@@ -251,8 +259,6 @@ class IncrementalDexCompiler(
             )
             bytesMap[className] = bytes
         }
-        classMetaByModule[module.gradlePath] = metaMap
-        classBytesByModule[module.gradlePath] = bytesMap
         if (module.gradlePath !in apkBaselineMetaByModule) {
             apkBaselineMetaByModule[module.gradlePath] = metaMap.toMap()
             apkBaselineBytesByModule[module.gradlePath] = bytesMap.toMap()
@@ -262,26 +268,40 @@ class IncrementalDexCompiler(
         baselineDexFilesByModule[module.gradlePath] = rawDexFiles
 
         val persistedDexMap = mutableMapOf<String, ByteArray>()
-        val baselineTimestamp = rawDexFiles.values.maxOfOrNull { it.lastModified() } ?: 0L
-        val persistedDir = File(module.moduleDir, "build/tmp/debroid-hotreload/$modVariant")
-        if (persistedDir.isDirectory) {
-            persistedDir.walkTopDown()
-                .filter { it.isFile && it.extension == "dex" }
-                .forEach { dexFile ->
-                    if (dexFile.lastModified() >= baselineTimestamp) {
-                        val className = dexFile.relativeTo(persistedDir)
-                            .invariantSeparatorsPath
-                            .removeSuffix(".dex")
-                            .replace('/', '.')
-                        val bytes = dexFile.readBytes()
-                        persistedDexMap[className] = bytes
-                        AdditiveClassMerger.parseDexMembers(bytes, className)?.let { parsed ->
-                            recordCumulativeStubs(module.gradlePath, className, parsed)
-                        }
-                    }
+        val loadedFromDeviceStore = devicePatchStore?.loadModulePatches(module.gradlePath)
+        if (loadedFromDeviceStore != null) {
+            for ((className, clsBytes) in loadedFromDeviceStore.classBytesByName) {
+                bytesMap[className] = clsBytes
+                metaMap[className] = ClassFileMeta(
+                    lastModified = -1L,
+                    length = clsBytes.size.toLong(),
+                    sha256 = sha256(clsBytes)
+                )
+            }
+            for ((className, dexBytes) in loadedFromDeviceStore.dexBytesByName) {
+                persistedDexMap[className] = dexBytes
+                AdditiveClassMerger.parseDexMembers(dexBytes, className)?.let { parsed ->
+                    recordCumulativeStubs(module.gradlePath, className, parsed)
                 }
+            }
+            syntheticCountByOwnerClass.putAll(loadedFromDeviceStore.syntheticCountsByOwner)
+            if (loadedFromDeviceStore.classBytesByName.isNotEmpty() ||
+                loadedFromDeviceStore.dexBytesByName.isNotEmpty()
+            ) {
+                verboseLogger?.log(
+                    "restored saved device patches for ${module.gradlePath}: " +
+                        "classes=${loadedFromDeviceStore.classBytesByName.size} " +
+                        "dex=${loadedFromDeviceStore.dexBytesByName.size}"
+                )
+            }
         }
+        classMetaByModule[module.gradlePath] = metaMap
+        classBytesByModule[module.gradlePath] = bytesMap
         dexBytesByModule[module.gradlePath] = persistedDexMap
+        verboseLogger?.log(
+            "baseline snapshot for ${module.gradlePath}: classes=${files.size} " +
+                "dex_archive=${rawDexFiles.size} in ${System.currentTimeMillis() - t0}ms"
+        )
     }
 
     fun resetToApkBaseline() {
@@ -297,10 +317,10 @@ class IncrementalDexCompiler(
         cumulativeStubsByModule.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
-        for ((_, moduleDir) in moduleDirsByPath) {
-            val modVariant = resolveVariantForDir(moduleDir)
-            File(moduleDir, "build/tmp/debroid-hotreload/$modVariant").deleteRecursively()
-        }
+        syntheticCountByOwnerClass.clear()
+        pendingDevicePatchEntries.clear()
+        lastFreshPatchDirsByModule = emptyMap()
+        devicePatchStore?.clearAll(appInstallTimeProvider?.invoke())
     }
 
     fun reapplyFromApkBaseline(
@@ -324,10 +344,17 @@ class IncrementalDexCompiler(
             }
         }
 
-        val collected = when (val res = collectModifiedClasses(allTargetModules)) {
+        val collected = when (val res = collectModifiedClassesSafe(allTargetModules)) {
             is ClassCollectionResult.Incompatible -> {
                 return CompilationOutcome.StructuralIncompatible(
                     reason = res.reason,
+                    diffMs = System.currentTimeMillis() - diffStartMs
+                )
+            }
+            is ClassCollectionResult.Failed -> {
+                return CompilationOutcome.ToolError(
+                    code = "DIFF_FAILED",
+                    message = res.message,
                     diffMs = System.currentTimeMillis() - diffStartMs
                 )
             }
@@ -373,39 +400,52 @@ class IncrementalDexCompiler(
         if (!dexRoot.isDirectory) return
         val allDirs = dexRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
         for (dir in allDirs) {
-            val isExtDex = dir.name.startsWith("mergeExtDex")
+            // Skip mergeExtDex (third-party libraries); only collect project/library merged dex paths lazily.
+            if (dir.name.startsWith("mergeExtDex")) continue
             dir.walkTopDown()
                 .filter { it.isFile && it.extension == "dex" }
-                .forEach { dexFile ->
-                    if (isExtDex) {
-                        appExtDexFiles.add(dexFile)
-                    } else {
-                        val parsedMap = runCatching {
-                            AdditiveClassMerger.parseAllDexClasses(dexFile.readBytes())
-                        }.getOrNull().orEmpty()
-                        for ((className, members) in parsedMap) {
-                            val existing = baselineDexMembersByClassName[className]
-                            baselineDexMembersByClassName[className] = if (existing == null) {
-                                members
-                            } else {
-                                mergeDexMembers(existing, members)
-                            }
-                        }
-                    }
-                }
+                .forEach { appMergedDexFiles.add(it) }
         }
     }
 
-    private fun lookupInstalledDexMembers(className: String): AdditiveClassMerger.DexClassMembers? {
+    private fun ensureAppDexDescriptorsIndexed() {
+        if (appDexDescriptorsIndexed) return
+        appDexDescriptorsIndexed = true
+        if (appMergedDexFiles.isEmpty()) return
+        val t0 = System.currentTimeMillis()
+        for (dexFile in appMergedDexFiles) {
+            val names = runCatching {
+                AdditiveClassMerger.extractDexClassNames(dexFile.readBytes())
+            }.getOrNull().orEmpty()
+            for (clsName in names) {
+                appClassToDexFile.putIfAbsent(clsName, dexFile)
+            }
+        }
+        verboseLogger?.log(
+            "indexed ${appClassToDexFile.size} dex class descriptors from ${appMergedDexFiles.size} file(s) " +
+                "in ${System.currentTimeMillis() - t0}ms"
+        )
+    }
+
+    private fun lookupInstalledDexMembers(
+        className: String,
+        allowSlowApkFallback: Boolean = false
+    ): AdditiveClassMerger.DexClassMembers? {
         ensureAppMergedDexIndexed()
         baselineDexMembersByClassName[className]?.let { return it }
         if (className in negativeBaselineLookups) return null
 
-        val found = appExtDexFiles.firstNotNullOfOrNull { extDex ->
-            runCatching { AdditiveClassMerger.parseSingleDexClass(extDex.readBytes(), className) }.getOrNull()
-        } ?: localApkFiles.firstNotNullOfOrNull { apkFile ->
-            searchSingleClassInApkZip(apkFile, className)
-        } ?: lookupFromDeviceBaseApkIfNeeded(className)
+        ensureAppDexDescriptorsIndexed()
+        var found = appClassToDexFile[className]?.let { targetDex ->
+            runCatching { AdditiveClassMerger.parseSingleDexClass(targetDex.readBytes(), className) }.getOrNull()
+        }
+
+        // Only scan local APKs / device base.apk when no merged project/lib dexes exist locally.
+        if (found == null && (appMergedDexFiles.isEmpty() || allowSlowApkFallback)) {
+            found = localApkFiles.firstNotNullOfOrNull { apkFile ->
+                searchSingleClassInApkZip(apkFile, className)
+            } ?: if (appMergedDexFiles.isEmpty()) lookupFromDeviceBaseApkIfNeeded(className) else null
+        }
 
         if (found != null) {
             baselineDexMembersByClassName[className] = found
@@ -515,6 +555,7 @@ class IncrementalDexCompiler(
             File(moduleDir, "build/intermediates/kotlin-classes/$modVariant").isDirectory
     }
 
+    @Suppress("ReturnCount")
     fun compileAndDex(
         changesByModule: Map<GradleModule, List<File>>,
         stagingDir: File
@@ -528,6 +569,7 @@ class IncrementalDexCompiler(
             }
         }
 
+        lastFreshPatchDirsByModule = emptyMap()
         val primaryCompileRes = compilePrimaryModules(changesByModule)
         val compileMs = System.currentTimeMillis() - compileStartMs
         if (primaryCompileRes.isFailure) {
@@ -542,10 +584,19 @@ class IncrementalDexCompiler(
         kspChangeDetector.recordSuccessfulCompile(changesByModule.values.flatten())
 
         val diffStartMs = System.currentTimeMillis()
-        val primaryClasses = when (val res = collectModifiedClasses(changesByModule)) {
+        val primaryClasses = when (val res = collectModifiedClassesSafe(changesByModule, lastFreshPatchDirsByModule)) {
             is ClassCollectionResult.Incompatible -> {
                 val diffMs = System.currentTimeMillis() - diffStartMs
                 return CompilationOutcome.StructuralIncompatible(res.reason, compileMs = compileMs, diffMs = diffMs)
+            }
+            is ClassCollectionResult.Failed -> {
+                val diffMs = System.currentTimeMillis() - diffStartMs
+                return CompilationOutcome.ToolError(
+                    code = "DIFF_FAILED",
+                    message = res.message,
+                    compileMs = compileMs,
+                    diffMs = diffMs
+                )
             }
             is ClassCollectionResult.Collected -> res.entries
         }
@@ -565,6 +616,14 @@ class IncrementalDexCompiler(
         if (depOutcome.incompatibleReason != null) {
             return CompilationOutcome.StructuralIncompatible(
                 reason = depOutcome.incompatibleReason,
+                compileMs = compileMs,
+                diffMs = diffMs + depOutcome.extraDiffMs
+            )
+        }
+        if (depOutcome.toolErrorMessage != null) {
+            return CompilationOutcome.ToolError(
+                code = "DIFF_FAILED",
+                message = depOutcome.toolErrorMessage,
                 compileMs = compileMs,
                 diffMs = diffMs + depOutcome.extraDiffMs
             )
@@ -599,6 +658,11 @@ class IncrementalDexCompiler(
                 dexMs = dexMs
             )
             is CompilationOutcome.Failure -> packaged.copy(compileMs = compileMs)
+            is CompilationOutcome.ToolError -> packaged.copy(
+                compileMs = compileMs,
+                diffMs = diffMs,
+                dexMs = dexMs
+            )
             is CompilationOutcome.StructuralIncompatible -> packaged.copy(compileMs = compileMs, diffMs = diffMs)
         }
     }
@@ -606,7 +670,8 @@ class IncrementalDexCompiler(
     private data class DependentCompileStats(
         val dependentsCompileMs: Long = 0L,
         val extraDiffMs: Long = 0L,
-        val incompatibleReason: String? = null
+        val incompatibleReason: String? = null,
+        val toolErrorMessage: String? = null
     )
 
     private fun compilePrimaryModules(changesByModule: Map<GradleModule, List<File>>): Result<Unit> {
@@ -697,6 +762,7 @@ class IncrementalDexCompiler(
             stagedPatches.add(module.gradlePath to patchDir)
             sessionPatchDirsByModule.getOrPut(module.gradlePath) { mutableListOf() }.add(patchDir)
         }
+        lastFreshPatchDirsByModule = stagedPatches.toMap()
         return Result.success(Unit)
     }
 
@@ -806,14 +872,22 @@ class IncrementalDexCompiler(
                 )
             )
             val batchMap = mapOf(batch.module to batch.filesWithReasons.keys.toList())
+            lastFreshPatchDirsByModule = emptyMap()
             if (compilePrimaryModules(batchMap).isSuccess) {
                 val d0 = System.currentTimeMillis()
-                when (val depRes = collectModifiedClasses(batchMap)) {
+                when (val depRes = collectModifiedClassesSafe(batchMap, lastFreshPatchDirsByModule)) {
                     is ClassCollectionResult.Incompatible -> {
                         return DependentCompileStats(
                             dependentsCompileMs = System.currentTimeMillis() - depStartMs,
                             extraDiffMs = extraDiffMs + (System.currentTimeMillis() - d0),
                             incompatibleReason = depRes.reason
+                        )
+                    }
+                    is ClassCollectionResult.Failed -> {
+                        return DependentCompileStats(
+                            dependentsCompileMs = System.currentTimeMillis() - depStartMs,
+                            extraDiffMs = extraDiffMs + (System.currentTimeMillis() - d0),
+                            toolErrorMessage = depRes.message
                         )
                     }
                     is ClassCollectionResult.Collected -> {
@@ -871,12 +945,19 @@ class IncrementalDexCompiler(
         var extraDiff = 0L
         if (depResult.isSuccess) {
             val d0 = System.currentTimeMillis()
-            when (val depRes = collectModifiedClasses(depChanges)) {
+            when (val depRes = collectModifiedClassesSafe(depChanges)) {
                 is ClassCollectionResult.Incompatible -> {
                     return DependentCompileStats(
                         dependentsCompileMs = depCompileMs,
                         extraDiffMs = System.currentTimeMillis() - d0,
                         incompatibleReason = depRes.reason
+                    )
+                }
+                is ClassCollectionResult.Failed -> {
+                    return DependentCompileStats(
+                        dependentsCompileMs = depCompileMs,
+                        extraDiffMs = System.currentTimeMillis() - d0,
+                        toolErrorMessage = depRes.message
                     )
                 }
                 is ClassCollectionResult.Collected -> {
@@ -1039,25 +1120,26 @@ class IncrementalDexCompiler(
         val baseFlags: List<String>,
         val stagingDir: File,
         val mergedInputsDir: File,
-        val perClassOutDir: File,
-        val syntheticMarker: String,
-        val backportMarker: String
+        val perClassOutDir: File
     )
 
     private sealed class ClassCollectionResult {
         data class Collected(val entries: List<ModifiedClassEntry>) : ClassCollectionResult()
         data class Incompatible(val reason: String) : ClassCollectionResult()
+        data class Failed(val message: String) : ClassCollectionResult()
     }
 
     private inner class ModuleCollectState(
         val module: GradleModule,
         val previousMeta: Map<String, ClassFileMeta>,
         val previousBytesMap: Map<String, ByteArray>,
-        val currentClasses: Map<String, File>,
+        val candidateClasses: Map<String, File>,
+        val fullClassesProvider: () -> Map<String, File>,
         val editedBaseNames: Set<String>,
         val redirectedIfaces: MutableMap<String, List<Pair<String, String>>>
     ) {
-        val updatedMeta = mutableMapOf<String, ClassFileMeta>()
+        val currentClasses: Map<String, File> by lazy(fullClassesProvider)
+        val updatedMeta = previousMeta.toMutableMap()
         val updatedBytesMap = previousBytesMap.toMutableMap()
         val activeRenames = activeClassRenamesByModule[module.gradlePath]
             ?.let { LinkedHashMap(it) }
@@ -1073,13 +1155,13 @@ class IncrementalDexCompiler(
         fun resolveClassBytes(internalName: String): ByteArray? {
             val dotName = internalName.replace('/', '.')
             updatedBytesMap[dotName]?.let { return it }
-            val file = currentClasses[dotName] ?: return null
+            val file = candidateClasses[dotName] ?: currentClasses[dotName] ?: return null
             if (!file.exists()) return null
             return file.readBytes().also { updatedBytesMap[dotName] = it }
         }
 
         fun scanModifiedCandidates() {
-            for ((className, classFile) in currentClasses) {
+            for ((className, classFile) in candidateClasses) {
                 val prevMeta = previousMeta[className]
                 val curLastModified = classFile.lastModified()
                 val curLength = classFile.length()
@@ -1235,17 +1317,45 @@ class IncrementalDexCompiler(
         }
     }
 
-    private fun collectModifiedClasses(
-        changesByModule: Map<GradleModule, List<File>>
+    @Suppress("TooGenericExceptionCaught")
+    private fun collectModifiedClassesSafe(
+        changesByModule: Map<GradleModule, List<File>>,
+        freshPatchDirsByModule: Map<String, File> = emptyMap()
     ): ClassCollectionResult {
+        return try {
+            collectModifiedClasses(changesByModule, freshPatchDirsByModule)
+        } catch (e: Exception) {
+            ClassCollectionResult.Failed(
+                formatSingleLineErrorMessage("Class diff failed: ${e.javaClass.simpleName}: ${e.message}")
+            )
+        }
+    }
+
+    private fun collectModifiedClasses(
+        changesByModule: Map<GradleModule, List<File>>,
+        freshPatchDirsByModule: Map<String, File> = emptyMap()
+    ): ClassCollectionResult {
+        val totalStartMs = System.currentTimeMillis()
+        var classReadMs = 0L
+        var analysisMs = 0L
+        var scannedCount = 0
         val changedClasses = LinkedHashMap<String, ModifiedClassEntry>()
         val completedStates = mutableListOf<ModuleCollectState>()
         for ((module, sourceFiles) in changesByModule) {
+            val readStart = System.currentTimeMillis()
+            val freshPatchDir = freshPatchDirsByModule[module.gradlePath]
+            val candidateClasses = if (freshPatchDir != null && freshPatchDir.isDirectory) {
+                scanDirectoryClassFiles(freshPatchDir)
+            } else {
+                scanModuleClassFiles(module)
+            }
+            scannedCount += candidateClasses.size
             val state = ModuleCollectState(
                 module = module,
                 previousMeta = classMetaByModule[module.gradlePath].orEmpty(),
                 previousBytesMap = classBytesByModule[module.gradlePath].orEmpty(),
-                currentClasses = scanModuleClassFiles(module),
+                candidateClasses = candidateClasses,
+                fullClassesProvider = { scanModuleClassFiles(module) },
                 editedBaseNames = sourceFiles.map { it.nameWithoutExtension }.toSet(),
                 redirectedIfaces = redirectedInterfacesByModule[module.gradlePath]
                     ?.let { LinkedHashMap(it) }
@@ -1253,7 +1363,10 @@ class IncrementalDexCompiler(
             )
 
             state.scanModifiedCandidates()
+            classReadMs += System.currentTimeMillis() - readStart
             state.structuralIncompatibleReason?.let { return ClassCollectionResult.Incompatible(it) }
+
+            val analyzeStart = System.currentTimeMillis()
             state.collectNewlyRedirectedInterfaceCallers()
             state.detectAndRegisterAnonymousClassRenames()
             state.collectNewlyRenamedClassCallers()
@@ -1288,6 +1401,7 @@ class IncrementalDexCompiler(
                     changedClasses[effectiveClassName] = entry
                 }
             }
+            analysisMs += System.currentTimeMillis() - analyzeStart
             completedStates.add(state)
         }
         for (state in completedStates) {
@@ -1297,6 +1411,11 @@ class IncrementalDexCompiler(
             redirectedInterfacesByModule[modPath] = state.redirectedIfaces
             activeClassRenamesByModule[modPath] = state.activeRenames
         }
+        val totalMs = System.currentTimeMillis() - totalStartMs
+        verboseLogger?.log(
+            "diff breakdown: class_read=${classReadMs}ms analysis=${analysisMs}ms total=${totalMs}ms " +
+                "(scanned=$scannedCount modified=${changedClasses.size})"
+        )
         return ClassCollectionResult.Collected(changedClasses.values.toList())
     }
 
@@ -1309,7 +1428,7 @@ class IncrementalDexCompiler(
         val modulePath = state.module.gradlePath
         val prevBytes = state.previousBytesMap[className]
         val baselineSuper = resolveBaselineSuperClass(modulePath, className)
-        val hiltSibling = hasHiltSibling(className, state.currentClasses, state.previousMeta)
+        val hiltSibling = hasHiltSibling(className, state.candidateClasses, state.previousMeta)
         val isSynthesizedDefaultImpls = className in state.synthesizedDefaultImplsByClass
         val hiltCurrentBytes = if (isSynthesizedDefaultImpls) {
             rawOrSynthesizedBytes
@@ -1426,37 +1545,41 @@ class IncrementalDexCompiler(
         modulePath: String,
         className: String
     ): AdditiveClassMerger.DexClassMembers? {
-        lookupInstalledDexMembers(className)?.let { return it }
-        return baselineDexFilesByModule[modulePath]?.get(className)
+        baselineDexFilesByModule[modulePath]?.get(className)
             ?.takeIf { it.exists() }
             ?.readBytes()
             ?.let { AdditiveClassMerger.parseDexMembers(it, className) }
+            ?.let { return it }
+        return lookupInstalledDexMembers(className)
     }
 
     private fun resolveBaselineSuperClass(modulePath: String, className: String): String? {
         cumulativeStubsByModule[modulePath]?.get(className)?.superClassName?.let { return it }
-        lookupInstalledDexMembers(className)?.superClassName?.let { return it }
         dexBytesByModule[modulePath]?.get(className)
             ?.let { AdditiveClassMerger.parseDexMembers(it, className)?.superClassName }
             ?.let { return it }
-        return baselineDexFilesByModule[modulePath]?.get(className)
+        baselineDexFilesByModule[modulePath]?.get(className)
             ?.takeIf { it.exists() }
             ?.readBytes()
             ?.let { AdditiveClassMerger.parseDexMembers(it, className)?.superClassName }
+            ?.let { return it }
+        return lookupInstalledDexMembers(className)?.superClassName
     }
 
     private fun hasHiltSibling(
         className: String,
-        currentClasses: Map<String, File>,
+        candidateClasses: Map<String, File>,
         previousMeta: Map<String, ClassFileMeta>
     ): Boolean {
         val pkg = className.substringBeforeLast('.', "")
         val simpleWithDollars = if (pkg.isEmpty()) className else className.substring(pkg.length + 1)
+        if (simpleWithDollars.endsWith("Kt") || simpleWithDollars.contains('$')) return false
         val hiltSimple = "Hilt_${simpleWithDollars.replace('$', '_')}"
         val hiltClassName = if (pkg.isEmpty()) hiltSimple else "$pkg.$hiltSimple"
-        return hiltClassName in currentClasses ||
-            hiltClassName in previousMeta ||
-            lookupInstalledDexMembers(hiltClassName) != null
+        if (hiltClassName in candidateClasses || hiltClassName in previousMeta) return true
+        ensureAppMergedDexIndexed()
+        ensureAppDexDescriptorsIndexed()
+        return hiltClassName in appClassToDexFile
     }
 
     private fun isUnchangedClassFile(
@@ -1484,27 +1607,18 @@ class IncrementalDexCompiler(
         return prefixes.any { simpleName.startsWith(it) }
     }
 
+    @Suppress("TooGenericExceptionCaught", "LongMethod")
     private fun packageDexPayloads(
         modifiedClasses: List<ModifiedClassEntry>,
         stagingDir: File
     ): CompilationOutcome {
         stagingDir.deleteRecursively()
         stagingDir.mkdirs()
+        pendingDevicePatchEntries.clear()
 
         val d8 = d8PathProvider()
-        val baseFlags = d8BaseFlags(d8)
+        val baseFlags = d8BaseFlags()
         val generation = ++reloadGeneration
-        val token = ((System.nanoTime() ushr TOKEN_SHIFT_BITS) xor generation.toLong()) and POSITIVE_LONG_MASK
-        val lambdaToken = token.toString(BASE36_RADIX).uppercase(Locale.US)
-            .padStart(LAMBDA_TOKEN_LENGTH, '0')
-            .takeLast(LAMBDA_TOKEN_LENGTH)
-        val backportToken = token.toString(BASE36_RADIX).uppercase(Locale.US)
-            .padStart(BACKPORT_TOKEN_LENGTH, '0')
-            .takeLast(BACKPORT_TOKEN_LENGTH)
-        // Preserve exact "$$ExternalSyntheticLam" / "$$ExternalSyntheticBac" prefixes so DEX string_ids
-        // lexicographical sort order is mathematically invariant (avoiding JVMTI_ERROR_60).
-        val syntheticMarker = "\$\$ExternalSyntheticLam$lambdaToken"
-        val backportMarker = "\$\$ExternalSyntheticBac$backportToken"
         val payloads = mutableListOf<ClassDexPayload>()
         val mergedInputsDir = File(stagingDir, "merged_inputs").apply { mkdirs() }
         val perClassOutDir = File(stagingDir, "per_class_out").apply { mkdirs() }
@@ -1513,9 +1627,7 @@ class IncrementalDexCompiler(
             baseFlags = baseFlags,
             stagingDir = stagingDir,
             mergedInputsDir = mergedInputsDir,
-            perClassOutDir = perClassOutDir,
-            syntheticMarker = syntheticMarker,
-            backportMarker = backportMarker
+            perClassOutDir = perClassOutDir
         )
 
         val initialInputFiles = modifiedClasses.mapIndexed { index, entry ->
@@ -1526,15 +1638,16 @@ class IncrementalDexCompiler(
             initialInputFiles.map { it.absolutePath }
         val d8StartMs = System.currentTimeMillis()
         val batchRes = executeD8(d8, batchArgs)
+        val d8Label = resolvedAppD8?.let { "${it.d8Jar.name} v${it.d8Version ?: "unknown"}" } ?: File(d8).name
         verboseLogger?.log(
-            "D8 --file-per-class inputs=${initialInputFiles.size} ok=${batchRes.isSuccess} " +
+            "D8 ($d8Label) --file-per-class inputs=${initialInputFiles.size} ok=${batchRes.isSuccess} " +
                 "in ${System.currentTimeMillis() - d8StartMs}ms"
         )
         if (batchRes.isFailure) {
-            val firstClass = modifiedClasses.first().className
-            return CompilationOutcome.Failure(
-                module = firstClass,
-                diagnostic = "d8 failed for $firstClass: ${batchRes.exceptionOrNull()?.message}"
+            val rawErr = batchRes.exceptionOrNull()?.message.orEmpty()
+            return CompilationOutcome.ToolError(
+                code = "DEX_FAILED",
+                message = formatSingleLineErrorMessage("d8 ($d8Label) failed: $rawErr")
             )
         }
 
@@ -1550,8 +1663,11 @@ class IncrementalDexCompiler(
             .toList()
 
         var fallbackCombinedDex: File? = null
+        var addedSyntheticsCount = 0
         val entryByClassName = modifiedClasses.associateBy { it.className }
+
         if (perClassDexFiles.isNotEmpty()) {
+            val rawDexByClass = LinkedHashMap<String, ByteArray>(perClassDexFiles.size)
             for (dexFile in perClassDexFiles) {
                 val rawDexClassName = dexFile.relativeTo(perClassOutDir)
                     .invariantSeparatorsPath
@@ -1564,41 +1680,88 @@ class IncrementalDexCompiler(
                         rawBytes = AdditiveClassMerger.alignDexMethodAccessFlags(rawBytes, rawDexClassName, prevDex)
                     }
                     dexBytesByModule.getOrPut(matchingEntry.modulePath) { mutableMapOf() }[rawDexClassName] = rawBytes
-                    persistRedefinedDex(matchingEntry.modulePath, rawDexClassName, rawBytes)
                 }
-                val dexClassName = rawDexClassName
-                    .replace(DEFAULT_SYNTHETIC_MARKER, syntheticMarker)
-                    .replace(DEFAULT_BACKPORT_MARKER, backportMarker)
-                val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
-                targetDex.writeBytes(
-                    transformDexBytesWithSyntheticMarker(rawBytes, syntheticMarker, backportMarker)
+                rawDexByClass[rawDexClassName] = rawBytes
+            }
+
+            val rewriteResult = try {
+                DexSyntheticRewriter.rewriteBatch(rawDexByClass, generation)
+            } catch (e: Exception) {
+                return CompilationOutcome.ToolError(
+                    code = "DEX_FAILED",
+                    message = formatSingleLineErrorMessage(
+                        "dex synthetic rewrite failed: ${e.javaClass.simpleName}: ${e.message}"
+                    )
                 )
+            }
+
+            for ((owner, currentSynthCount) in rewriteResult.syntheticCountByOwner) {
+                val prevCount = resolvePreviousSyntheticCount(owner, entryByClassName[owner])
+                if (prevCount != null && currentSynthCount > prevCount) {
+                    addedSyntheticsCount += (currentSynthCount - prevCount)
+                }
+                syntheticCountByOwnerClass[owner] = currentSynthCount
+            }
+
+            for ((rawDexClassName, rewrittenBytes) in rewriteResult.rewrittenDexByRawClass) {
+                val matchingEntry = entryByClassName[rawDexClassName]
+                val finalClassName = rewriteResult.finalClassNameByRawClass[rawDexClassName] ?: rawDexClassName
+                val isD8Synth = rawDexClassName in rewriteResult.synthesizedRawClasses
+                val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
+                targetDex.writeBytes(rewrittenBytes)
+                if (matchingEntry != null) {
+                    pendingDevicePatchEntries.add(
+                        DevicePatchStore.AppliedPatchEntry(
+                            modulePath = matchingEntry.modulePath,
+                            className = rawDexClassName,
+                            classBytes = matchingEntry.unpatchedCurrentBytes,
+                            dexBytes = rawDexByClass[rawDexClassName],
+                            syntheticCount = rewriteResult.syntheticCountByOwner[rawDexClassName]
+                        )
+                    )
+                }
                 payloads.add(
                     ClassDexPayload(
-                        className = dexClassName,
+                        className = finalClassName,
                         dexFile = targetDex,
                         reinitClinit = matchingEntry?.reinitClinit ?: false,
                         resetScopeKeys = matchingEntry?.resetScopeKeys.orEmpty(),
                         resetScope = matchingEntry?.resetScope ?: false,
                         changedScopeKeys = matchingEntry?.changedScopeKeys.orEmpty(),
                         invalidateAllClassScopes = matchingEntry?.invalidateAllClassScopes ?: false,
-                        staticFieldUpdates = matchingEntry?.staticFieldUpdates.orEmpty()
+                        staticFieldUpdates = matchingEntry?.staticFieldUpdates.orEmpty(),
+                        isD8Synthetic = isD8Synth
                     )
                 )
             }
         } else {
             val fallbackDex = File(perClassOutDir, "classes.dex")
             if (!fallbackDex.exists()) {
-                return CompilationOutcome.Failure(module = "d8", diagnostic = "d8 produced no dex output")
+                return CompilationOutcome.ToolError(code = "DEX_FAILED", message = "d8 produced no dex output")
             }
-            val rewrittenFallback = transformDexBytesWithSyntheticMarker(
-                fallbackDex.readBytes(),
-                syntheticMarker,
-                backportMarker
-            )
+            val rawFallback = fallbackDex.readBytes()
+            val rewriteFallback = try {
+                DexSyntheticRewriter.rewriteBatch(mapOf("classes" to rawFallback), generation)
+                    .rewrittenDexByRawClass["classes"] ?: rawFallback
+            } catch (e: Exception) {
+                return CompilationOutcome.ToolError(
+                    code = "DEX_FAILED",
+                    message = formatSingleLineErrorMessage(
+                        "dex rewrite failed: ${e.javaClass.simpleName}: ${e.message}"
+                    )
+                )
+            }
             for (entry in modifiedClasses) {
                 val targetDex = File(stagingDir, "redefine_${payloads.size}.dex")
-                targetDex.writeBytes(rewrittenFallback)
+                targetDex.writeBytes(rewriteFallback)
+                pendingDevicePatchEntries.add(
+                    DevicePatchStore.AppliedPatchEntry(
+                        modulePath = entry.modulePath,
+                        className = entry.className,
+                        classBytes = entry.unpatchedCurrentBytes,
+                        dexBytes = rawFallback
+                    )
+                )
                 payloads.add(
                     ClassDexPayload(
                         className = entry.className,
@@ -1613,7 +1776,7 @@ class IncrementalDexCompiler(
                 )
             }
             val targetCombined = File(stagingDir, "new_classes.dex")
-            targetCombined.writeBytes(rewrittenFallback)
+            targetCombined.writeBytes(rewriteFallback)
             fallbackCombinedDex = targetCombined
         }
 
@@ -1623,8 +1786,24 @@ class IncrementalDexCompiler(
 
         return CompilationOutcome.Success(
             classPayloads = orderedPayloads,
-            combinedDexFile = fallbackCombinedDex
+            combinedDexFile = fallbackCombinedDex,
+            addedSyntheticsCount = addedSyntheticsCount
         )
+    }
+
+    private fun resolvePreviousSyntheticCount(ownerClassName: String, entry: ModifiedClassEntry?): Int? {
+        syntheticCountByOwnerClass[ownerClassName]?.let { return it }
+        val prefix = "$ownerClassName\$\$ExternalSynthetic"
+        val modPath = entry?.modulePath
+        if (modPath != null) {
+            val fromArchive = baselineDexFilesByModule[modPath]?.keys?.count { it.startsWith(prefix) } ?: 0
+            if (fromArchive > 0) return fromArchive
+        }
+        if (appDexDescriptorsIndexed) {
+            val fromMerged = appClassToDexFile.keys.count { it.startsWith(prefix) }
+            if (fromMerged > 0) return fromMerged
+        }
+        return null
     }
 
     private fun prepareInputClassFile(entry: ModifiedClassEntry, mergedInputsDir: File, index: Int): File {
@@ -1710,19 +1889,6 @@ class IncrementalDexCompiler(
         moduleStubs[className] = if (existing == null) prevMembers else mergeDexMembers(existing, prevMembers)
     }
 
-    private fun persistRedefinedDex(modulePath: String, className: String, dexBytes: ByteArray) {
-        val moduleDir = moduleDirsByPath[modulePath] ?: return
-        val moduleVariant = resolveVariantForDir(moduleDir)
-        runCatching {
-            val outFile = File(
-                moduleDir,
-                "build/tmp/debroid-hotreload/$moduleVariant/${className.replace('.', '/')}.dex"
-            )
-            outFile.parentFile?.mkdirs()
-            outFile.writeBytes(dexBytes)
-        }
-    }
-
     private fun fallbackMergeClassOnly(entry: ModifiedClassEntry, mergedInputsDir: File, index: Int): File? {
         val prevClassBytes = entry.previousClassBytes ?: return null
         val merged = AdditiveClassMerger.mergePreservingRemovedMembers(prevClassBytes, entry.mergedBytes)
@@ -1768,6 +1934,23 @@ class IncrementalDexCompiler(
     }
 
     private fun executeD8(d8Path: String, args: List<String>): Result<String> {
+        val filteredArgs = stripRejectedD8Flags(args)
+        val firstRes = invokeD8Once(d8Path, filteredArgs)
+        if (firstRes.isSuccess) return firstRes
+
+        val errMsg = firstRes.exceptionOrNull()?.message.orEmpty()
+        val unknownOpt = unknownD8OptionRegex.find(errMsg)?.groupValues?.get(1)
+        if (unknownOpt != null && unknownOpt.startsWith("--") && rejectedD8Flags.add(unknownOpt)) {
+            verboseLogger?.log("D8 rejected option '$unknownOpt'; caching removal for session and retrying once")
+            val retriedArgs = stripRejectedD8Flags(filteredArgs)
+            if (retriedArgs != filteredArgs) {
+                return invokeD8Once(d8Path, retriedArgs)
+            }
+        }
+        return firstRes
+    }
+
+    private fun invokeD8Once(d8Path: String, args: List<String>): Result<String> {
         val explicitJar = if (commandRunner is DefaultCommandRunner) resolvedAppD8?.d8Jar else null
         val inProcessResult = InProcessD8Runner.tryRunInProcess(explicitJar, d8Path, args)
         if (inProcessResult != null) {
@@ -1776,28 +1959,23 @@ class IncrementalDexCompiler(
         return commandRunner.runCommand(listOf(d8Path) + args, D8_TIMEOUT_SECONDS)
     }
 
-    private fun d8BaseFlags(d8Path: String): List<String> {
-        val btMajor = File(d8Path).parentFile?.name
-            ?.substringBefore('.')
-            ?.toIntOrNull() ?: 0
-        val r8VerParts = resolvedAppD8?.d8Version?.split('.').orEmpty()
-        val r8Major = r8VerParts.getOrNull(0)?.toIntOrNull() ?: 0
-        val r8Minor = r8VerParts.getOrNull(1)?.toIntOrNull() ?: 0
-        val supportsVerboseSynthetics = btMajor >= MIN_VERBOSE_SYNTHETIC_D8_MAJOR ||
-            r8Major >= MIN_VERBOSE_R8_MAJOR_9 ||
-            (r8Major == MIN_VERBOSE_R8_MAJOR_8 && r8Minor >= MIN_VERBOSE_R8_MINOR_3)
+    private fun stripRejectedD8Flags(args: List<String>): List<String> {
+        if (rejectedD8Flags.isEmpty()) return args
+        return args.filter { it !in rejectedD8Flags }
+    }
 
+    private fun d8BaseFlags(): List<String> {
         val desugar = desugarD8Config
         val effectiveMinApi = desugar?.minApi ?: resolvedAppD8?.apkMinApi ?: DEFAULT_MIN_API
-        val flags = mutableListOf("--min-api", effectiveMinApi.toString())
-        if (supportsVerboseSynthetics) {
-            flags.add("--verbose-synthetic-names")
+        val flags = mutableListOf("--debug", "--min-api", effectiveMinApi.toString())
+        val androidJar = desugar?.androidJar ?: resolveProjectAndroidJar()
+        if (androidJar != null && androidJar.isFile) {
+            flags.add("--lib")
+            flags.add(androidJar.absolutePath)
         }
         if (desugar != null) {
             flags.addAll(
                 listOf(
-                    "--lib",
-                    desugar.androidJar.absolutePath,
                     "--desugared-lib",
                     desugar.desugarConfigJson.absolutePath
                 )
@@ -1813,63 +1991,27 @@ class IncrementalDexCompiler(
                 }
             }
         }
-        return flags
+        return stripRejectedD8Flags(flags)
     }
 
-    private fun transformDexBytesWithSyntheticMarker(
-        rawBytes: ByteArray,
-        newMarker: String,
-        backportMarker: String
-    ): ByteArray {
-        if (!isValidDexHeader(rawBytes)) return rawBytes
-        val bytes = rawBytes.clone()
-        val oldBytes = DEFAULT_SYNTHETIC_MARKER.toByteArray(Charsets.US_ASCII)
-        val newBytes = newMarker.toByteArray(Charsets.US_ASCII)
-        val replacedMarker = oldBytes.size == newBytes.size && replaceAsciiBytesInPlace(bytes, oldBytes, newBytes)
-        val oldBpBytes = DEFAULT_BACKPORT_MARKER.toByteArray(Charsets.US_ASCII)
-        val newBpBytes = backportMarker.toByteArray(Charsets.US_ASCII)
-        val replacedBp = oldBpBytes.size == newBpBytes.size && replaceAsciiBytesInPlace(bytes, oldBpBytes, newBpBytes)
-        val replacedSynthAnn = replaceAsciiBytesInPlace(
-            bytes,
-            R8_SYNTHESIZED_ANNOTATION.toByteArray(Charsets.US_ASCII),
-            R8_SYNTHESIZED_NEUTRALIZED.toByteArray(Charsets.US_ASCII)
-        )
-        if (!replacedMarker && !replacedBp && !replacedSynthAnn) return rawBytes
-
-        val sha1 = MessageDigest.getInstance("SHA-1")
-        sha1.update(bytes, DEX_HEADER_MIN_BYTES, bytes.size - DEX_HEADER_MIN_BYTES)
-        System.arraycopy(sha1.digest(), 0, bytes, DEX_SIGNATURE_OFFSET, DEX_SIGNATURE_LENGTH)
-
-        val adler = Adler32()
-        adler.update(bytes, DEX_SIGNATURE_OFFSET, bytes.size - DEX_SIGNATURE_OFFSET)
-        ByteBuffer.wrap(bytes, DEX_CHECKSUM_OFFSET, Int.SIZE_BYTES)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(adler.value.toInt())
-
-        return bytes
-    }
-
-    private fun isValidDexHeader(bytes: ByteArray): Boolean {
-        return bytes.size >= DEX_HEADER_MIN_BYTES &&
-            bytes[0] == 'd'.code.toByte() &&
-            bytes[1] == 'e'.code.toByte() &&
-            bytes[2] == 'x'.code.toByte()
-    }
-
-    private fun replaceAsciiBytesInPlace(bytes: ByteArray, oldBytes: ByteArray, newBytes: ByteArray): Boolean {
-        var replaced = false
-        var idx = 0
-        while (idx <= bytes.size - oldBytes.size) {
-            val matches = oldBytes.indices.all { j -> bytes[idx + j] == oldBytes[j] }
-            if (matches) {
-                System.arraycopy(newBytes, 0, bytes, idx, newBytes.size)
-                replaced = true
-                idx += newBytes.size
-            } else {
-                idx++
-            }
-        }
-        return replaced
+    private fun resolveProjectAndroidJar(): File? {
+        if (commandRunner !is DefaultCommandRunner) return null
+        val appMod = knownModulesByPath.values.firstOrNull { it.type == ModuleType.ANDROID_APP }
+        val cpAndroidJar = appMod?.let(::tryLoadCachedAppClasspath)
+            ?.firstOrNull { it.endsWith("/android.jar") || it.endsWith("\\android.jar") }
+            ?.let(::File)
+            ?.takeIf { it.isFile }
+        if (cpAndroidJar != null) return cpAndroidJar
+        val sdkRoot = System.getenv("ANDROID_HOME")
+            ?: System.getenv("ANDROID_SDK_ROOT")
+            ?: File(System.getProperty("user.home"), "Library/Android/sdk").takeIf { it.isDirectory }?.absolutePath
+            ?: File(System.getProperty("user.home"), "Android/Sdk").takeIf { it.isDirectory }?.absolutePath
+            ?: return null
+        val platformsDir = File(sdkRoot, "platforms")
+        return platformsDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith("android-") }
+            ?.sortedByDescending { it.name.removePrefix("android-").toIntOrNull() ?: 0 }
+            ?.firstNotNullOfOrNull { File(it, "android.jar").takeIf(File::isFile) }
     }
 
     internal fun resolveModuleVariant(module: GradleModule): String = resolveVariantForDir(module.moduleDir)
@@ -1913,6 +2055,21 @@ class IncrementalDexCompiler(
             File(module.moduleDir, "build/classes/kotlin/main"),
             File(module.moduleDir, "build/classes/java/main")
         )
+    }
+
+    private fun scanDirectoryClassFiles(root: File): Map<String, File> {
+        if (!root.isDirectory) return emptyMap()
+        val result = LinkedHashMap<String, File>()
+        root.walkTopDown()
+            .filter { it.isFile && it.extension == "class" && !it.name.contains("module-info") }
+            .forEach { classFile ->
+                val relPath = classFile.relativeTo(root).invariantSeparatorsPath
+                if (!relPath.startsWith("META-INF/")) {
+                    val className = relPath.removeSuffix(".class").replace('/', '.')
+                    result.putIfAbsent(className, classFile)
+                }
+            }
+        return result
     }
 
     private fun scanModuleClassFiles(module: GradleModule): Map<String, File> {

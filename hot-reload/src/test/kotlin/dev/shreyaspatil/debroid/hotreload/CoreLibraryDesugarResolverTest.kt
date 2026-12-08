@@ -174,9 +174,10 @@ class CoreLibraryDesugarResolverTest {
             assertTrue("--lib" in firstD8)
             assertTrue("--desugared-lib" in firstD8)
 
-            // Verify $$ExternalSyntheticBackport0 was renamed to sort-preserving $$ExternalSyntheticBac<TOKEN>0
+            // Verify $$ExternalSyntheticBackport0 was renamed with $hr<gen> suffix and no --verbose-synthetic-names flag
+            assertTrue("--verbose-synthetic-names" !in firstD8)
             assertTrue(
-                payloads.any { it.className.contains("\$\$ExternalSyntheticBac") && it.className.endsWith("0") }
+                payloads.any { it.className.contains("\$\$ExternalSyntheticBackport0\$hr") && it.isD8Synthetic }
             )
         } finally {
             System.setProperty("user.home", prevGradleUserHome)

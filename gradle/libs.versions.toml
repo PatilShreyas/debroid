@@ -5,10 +5,12 @@ serialization = "1.7.3"
 junit = "5.11.0"
 mockk = "1.13.12"
 clikt = "4.4.0"
+smali-dexlib2 = "3.0.9"
 [libraries]
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 clikt = { module = "com.github.ajalt.clikt:clikt", version.ref = "clikt" }
+smali-dexlib2 = { module = "com.android.tools.smali:smali-dexlib2", version.ref = "smali-dexlib2" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
 junit-jupiter-engine = { module = "org.junit.jupiter:junit-jupiter-engine" }

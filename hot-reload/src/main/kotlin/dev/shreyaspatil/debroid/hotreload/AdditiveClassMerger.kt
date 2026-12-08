@@ -260,6 +260,9 @@ object AdditiveClassMerger {
     internal fun parseAllDexClasses(dexBytes: ByteArray): Map<String, DexClassMembers> =
         DexMemberParser.parseAllClasses(dexBytes)
 
+    internal fun extractDexClassNames(dexBytes: ByteArray): List<String> =
+        DexMemberParser.extractClassNames(dexBytes)
+
     internal fun extractClassMembers(classBytes: ByteArray): DexClassMembers? {
         val parsed = runCatching { parseClass(classBytes) }.getOrNull() ?: return null
         val methods = parsed.methods.members.map { normalizeLambdaStubFlags(it) }
@@ -585,6 +588,40 @@ private object DexMemberParser {
 
     fun parseSingleClass(dexBytes: ByteArray, targetClassName: String): AdditiveClassMerger.DexClassMembers? {
         return parseAllClasses(dexBytes, onlyClassName = targetClassName)[targetClassName]
+    }
+
+    fun extractClassNames(dexBytes: ByteArray): List<String> {
+        if (dexBytes.size < MIN_DEX_BYTES) return emptyList()
+        if (dexBytes[0] != 'd'.code.toByte() || dexBytes[1] != 'e'.code.toByte() || dexBytes[2] != 'x'.code.toByte()) {
+            return emptyList()
+        }
+        val buf = ByteBuffer.wrap(dexBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val stringIdsSize = buf.getInt(DEX_STRING_IDS_OFFSET)
+        val stringIdsOff = buf.getInt(DEX_STRING_IDS_OFFSET + 4)
+        val typeIdsSize = buf.getInt(DEX_TYPE_IDS_OFFSET)
+        val typeIdsOff = buf.getInt(DEX_TYPE_IDS_OFFSET + 4)
+        val classDefsSize = buf.getInt(DEX_CLASS_DEFS_OFFSET)
+        val classDefsOff = buf.getInt(DEX_CLASS_DEFS_OFFSET + 4)
+        if (classDefsSize <= 0) return emptyList()
+
+        val result = ArrayList<String>(classDefsSize)
+        for (i in 0..<classDefsSize) {
+            val typeIdx = buf.getInt(classDefsOff + i * DEX_CLASS_DEF_ITEM_SIZE)
+            if (typeIdx !in 0..<typeIdsSize) continue
+            val strIdx = buf.getInt(typeIdsOff + typeIdx * 4)
+            if (strIdx !in 0..<stringIdsSize) continue
+            val strDataOff = buf.getInt(stringIdsOff + strIdx * 4)
+            buf.position(strDataOff)
+            readUleb128(buf)
+            val start = buf.position()
+            var end = start
+            while (end < dexBytes.size && dexBytes[end] != 0.toByte()) end++
+            if (end > start + 2 && dexBytes[start] == 'L'.code.toByte() && dexBytes[end - 1] == ';'.code.toByte()) {
+                val raw = String(dexBytes, start + 1, end - start - 2, Charsets.UTF_8)
+                result.add(raw.replace('/', '.'))
+            }
+        }
+        return result
     }
 
     private fun readDexInterfaces(

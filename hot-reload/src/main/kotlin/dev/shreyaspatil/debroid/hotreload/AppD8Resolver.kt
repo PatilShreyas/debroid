@@ -47,9 +47,11 @@ internal object AppD8Resolver {
         modules: Collection<GradleModule>,
         resolveVariant: (GradleModule) -> String,
         fallbackD8Executable: String,
-        gradleUserHome: File = defaultGradleUserHome()
+        gradleUserHome: File = defaultGradleUserHome(),
+        deviceApkFallbackProvider: (() -> File?)? = null
     ): ResolvedAppD8? {
         val marker = extractD8MarkerFromProject(modules, resolveVariant)
+            ?: extractD8MarkerFromDeviceApk(deviceApkFallbackProvider)
         val desiredVersion = marker?.version
 
         val candidateJars = collectCandidateD8Jars(gradleUserHome, fallbackD8Executable)
@@ -69,6 +71,18 @@ internal object AppD8Resolver {
 
         val best = candidateJars.first()
         return ResolvedAppD8(best, readR8VersionFromJar(best), marker?.minApi)
+    }
+
+    private fun extractD8MarkerFromDeviceApk(deviceApkFallbackProvider: (() -> File?)?): ApkD8Marker? {
+        val apk = runCatching { deviceApkFallbackProvider?.invoke() }.getOrNull() ?: return null
+        if (!apk.isFile) return null
+        val dexBytes = runCatching {
+            ZipFile(apk).use { zip ->
+                val entry = zip.getEntry("classes.dex") ?: return@use null
+                zip.getInputStream(entry).use { it.readBytes() }
+            }
+        }.getOrNull()
+        return parseD8MarkerFromDexBytes(dexBytes)
     }
 
     private fun extractD8MarkerFromProject(
@@ -171,6 +185,12 @@ internal object AppD8Resolver {
 
     internal fun readR8VersionFromJar(jarFile: File): String? = runCatching {
         ZipFile(jarFile).use { zip ->
+            zip.getEntry("r8-version.properties")?.let { propEntry ->
+                val props = java.util.Properties()
+                zip.getInputStream(propEntry).use(props::load)
+                val raw = props.getProperty("version.version")?.trim()?.substringBefore(' ')
+                if (!raw.isNullOrBlank()) return@use raw
+            }
             val entry = zip.getEntry("com/android/tools/r8/Version.class") ?: return@use null
             val clsBytes = zip.getInputStream(entry).use { it.readBytes() }
             extractVersionUtf8FromClass(clsBytes)

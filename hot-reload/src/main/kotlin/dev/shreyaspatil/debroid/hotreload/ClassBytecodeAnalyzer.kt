@@ -98,6 +98,11 @@ internal object ClassBytecodeAnalyzer {
         "composableLambda",
         "composableLambdaInstance"
     )
+    private val lazyLayoutScopeDescriptors = setOf(
+        "Landroidx/compose/foundation/lazy/LazyListScope;",
+        "Landroidx/compose/foundation/lazy/grid/LazyGridScope;",
+        "Landroidx/compose/foundation/lazy/staggeredgrid/LazyStaggeredGridScope;"
+    )
 
     private class ParsedField(
         val accessFlags: Int,
@@ -148,6 +153,7 @@ internal object ClassBytecodeAnalyzer {
         val methodsEndOffset: Int = -1,
         val bootstrapTargets: Map<Int, Pair<String, String>>,
         val bootstrapArgsSummary: Map<Int, String> = emptyMap(),
+        val bootstrapInstantiatedTypes: Map<Int, String> = emptyMap(),
         val bootstrapAttrStartOffset: Int = -1,
         val bootstrapAttrEndOffset: Int = -1,
         val visibleAnnotationsSig: String = "",
@@ -1253,7 +1259,11 @@ internal object ClassBytecodeAnalyzer {
 
             val prevRemSig = extractRememberSignature(prev, prevMethod)
             val currRemSig = extractRememberSignature(curr, currMethod)
-            if (prevRemSig != currRemSig) {
+            val prevCallStruct = extractComposableCallStructure(prev, prevMethod)
+            val currCallStruct = extractComposableCallStructure(curr, currMethod)
+            val prevLazySigs = extractLazyLayoutBuilderSignatures(prev, prevMethod)
+            val currLazySigs = extractLazyLayoutBuilderSignatures(curr, currMethod)
+            if (prevRemSig != currRemSig || prevCallStruct != currCallStruct || prevLazySigs != currLazySigs) {
                 val currKey = extractMethodRestartGroupKey(curr, currMethod) ?: currLambdaKeys[currMethod.name]
                 val prevKey = extractMethodRestartGroupKey(prev, prevMethod) ?: prevLambdaKeys[prevMethod.name]
                 if (currKey != null) resetKeys.add(currKey)
@@ -1719,6 +1729,46 @@ internal object ClassBytecodeAnalyzer {
         return signature
     }
 
+    private fun extractComposableCallStructure(cls: DetailedClass, method: ParsedMethod): List<String> {
+        val code = method.codeBytes ?: return emptyList()
+        val insns = walkBytecode(cls, code)
+        val calls = mutableListOf<String>()
+        for (insn in insns) {
+            if (insn.opcode in 0xB6..0xB9) {
+                val ref = cls.resolveMemberRef(insn.operand) ?: continue
+                val (owner, name, desc) = ref
+                if (owner == COMPOSER_OWNER || owner == COMPOSER_KT_OWNER || owner == COMPOSABLE_LAMBDA_KT) {
+                    continue
+                }
+                if (desc.contains(COMPOSER_DESC)) {
+                    calls.add("$owner.$name:$desc")
+                }
+            }
+        }
+        return calls
+    }
+
+    private fun extractLazyLayoutBuilderSignatures(cls: DetailedClass, method: ParsedMethod): List<String> {
+        val code = method.codeBytes ?: return emptyList()
+        val insns = walkBytecode(cls, code)
+        val methodsByKey = cls.methods.associateBy { it.name to it.descriptor }
+        val result = mutableListOf<String>()
+        for (insn in insns) {
+            if (insn.opcode != 0xBA) continue // invokedynamic
+            val indy = cls.invokeDynamicByCp[insn.operand] ?: continue
+            val bsmIdx = indy.first
+            val instType = cls.bootstrapInstantiatedTypes[bsmIdx] ?: continue
+            if (lazyLayoutScopeDescriptors.none { instType.contains(it) }) continue
+            val target = cls.bootstrapTargets[bsmIdx]
+            val bodySig = target?.let { methodsByKey[it] }
+                ?.let { normalizeMethodInstructions(cls, it, expandIndy = true) }
+                ?: target?.toString()
+                ?: instType
+            result.add("LAZY:$instType|$bodySig")
+        }
+        return result
+    }
+
     private fun findMatchingUpdateRememberedValue(
         cls: DetailedClass,
         insns: List<BytecodeInsn>,
@@ -1877,11 +1927,34 @@ internal object ClassBytecodeAnalyzer {
         idx: Int
     ): Boolean {
         val insn = insns[idx]
-        if (insn.opcode != 0x12 && insn.opcode != 0x13) return false
-        val next = insns.getOrNull(idx + 1) ?: return false
-        if (next.opcode != 0xB8) return false
-        val ref = cls.resolveMemberRef(next.operand) ?: return false
-        return ref.first == COMPOSER_KT_OWNER && ref.second in composeSourceInfoMethods
+        if (insn.opcode == 0x12 || insn.opcode == 0x13) {
+            val next = insns.getOrNull(idx + 1)
+            if (next != null && next.opcode == 0xB8) {
+                val ref = cls.resolveMemberRef(next.operand)
+                if (ref != null && ref.first == COMPOSER_KT_OWNER && ref.second in composeSourceInfoMethods) {
+                    return true
+                }
+            }
+        }
+        if (insn.intConstant != null) {
+            // sourceInformationMarkerStart(Composer, int offsetKey, String info)
+            val afterTwo = insns.getOrNull(idx + 2)
+            if (afterTwo != null && afterTwo.opcode == 0xB8) {
+                val ref = cls.resolveMemberRef(afterTwo.operand)
+                if (ref != null && ref.first == COMPOSER_KT_OWNER && ref.second == "sourceInformationMarkerStart") {
+                    return true
+                }
+            }
+            // traceEventStart(int key, int dirty1, int dirty2, String info)
+            val afterFour = insns.getOrNull(idx + 4)
+            if (afterFour != null && afterFour.opcode == 0xB8) {
+                val ref = cls.resolveMemberRef(afterFour.operand)
+                if (ref != null && ref.first == COMPOSER_KT_OWNER && ref.second == "traceEventStart") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun formatInsnSignature(
@@ -2356,6 +2429,7 @@ internal object ClassBytecodeAnalyzer {
 
         val bootstrapTargets = HashMap<Int, Pair<String, String>>()
         val bootstrapArgsSummary = HashMap<Int, String>()
+        val bootstrapInstantiatedTypes = HashMap<Int, String>()
         var bootstrapAttrStartOffset = -1
         var bootstrapAttrEndOffset = -1
         var classVisibleAnnsSig = ""
@@ -2379,7 +2453,8 @@ internal object ClassBytecodeAnalyzer {
                     nameAndTypeByCp = nameAndTypeByCp,
                     methodHandleByCp = methodHandleByCp,
                     bootstrapTargets = bootstrapTargets,
-                    bootstrapArgsSummary = bootstrapArgsSummary
+                    bootstrapArgsSummary = bootstrapArgsSummary,
+                    bootstrapInstantiatedTypes = bootstrapInstantiatedTypes
                 )
             } else if (attrName == "RuntimeVisibleAnnotations" && attrLen >= 2) {
                 val sig = parseVisibleAnnotationsSig(buf, attrEnd, utf8Pool, constValByCp, classNameIdxByCp)
@@ -2421,6 +2496,7 @@ internal object ClassBytecodeAnalyzer {
             methodsEndOffset = methodsEndOffset,
             bootstrapTargets = bootstrapTargets,
             bootstrapArgsSummary = bootstrapArgsSummary,
+            bootstrapInstantiatedTypes = bootstrapInstantiatedTypes,
             bootstrapAttrStartOffset = bootstrapAttrStartOffset,
             bootstrapAttrEndOffset = bootstrapAttrEndOffset,
             visibleAnnotationsSig = classVisibleAnnsSig,
@@ -2462,7 +2538,8 @@ internal object ClassBytecodeAnalyzer {
         nameAndTypeByCp: Map<Int, Pair<Int, Int>>,
         methodHandleByCp: Map<Int, Pair<Int, Int>>,
         bootstrapTargets: MutableMap<Int, Pair<String, String>>,
-        bootstrapArgsSummary: MutableMap<Int, String>
+        bootstrapArgsSummary: MutableMap<Int, String>,
+        bootstrapInstantiatedTypes: MutableMap<Int, String>
     ) {
         val numBsm = buf.short.toInt() and U16_MASK
         for (bsmIdx in 0..<numBsm) {
@@ -2477,7 +2554,7 @@ internal object ClassBytecodeAnalyzer {
                     argSummaries.add("BSM:$owner.$mName")
                 }
             }
-            repeat(numArgs) {
+            for (argPos in 0..<numArgs) {
                 val argCpIdx = buf.short.toInt() and U16_MASK
                 val mh = methodHandleByCp[argCpIdx]
                 val mRef = mh?.let { memberRefByCp[it.second] }
@@ -2497,6 +2574,9 @@ internal object ClassBytecodeAnalyzer {
                         ?: classNameIdxByCp[argCpIdx]?.let { utf8Pool[it] }
                         ?: utf8Pool[argCpIdx]
                         ?: argCpIdx.toString()
+                    if (argPos == 2 && constSummary.startsWith("MT:")) {
+                        bootstrapInstantiatedTypes[bsmIdx] = constSummary.removePrefix("MT:")
+                    }
                     argSummaries.add(constSummary)
                 }
             }

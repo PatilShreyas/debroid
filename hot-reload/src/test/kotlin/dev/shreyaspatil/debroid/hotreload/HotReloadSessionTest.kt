@@ -438,13 +438,15 @@ class HotReloadSessionTest {
         val events = mutableListOf<HotReloadEvent>()
         session.run { events.add(it) }
 
-        assertEquals(4, events.size)
+        assertEquals(3, events.size)
         assertTrue(events[0] is HotReloadEvent.Watching)
         assertTrue(events[1] is HotReloadEvent.Reloading)
-        assertTrue(events[2] is HotReloadEvent.Reloaded)
         assertEquals(
-            HotReloadEvent.RuntimeError("IllegalStateException: Boom during recomposition (MainScreen.kt:12)"),
-            events[3]
+            HotReloadEvent.RuntimeError(
+                error = "IllegalStateException: Boom during recomposition (MainScreen.kt:12)",
+                kind = RuntimeErrorKind.RECOVERED
+            ),
+            events[2]
         )
     }
 
@@ -547,9 +549,8 @@ class HotReloadSessionTest {
         assertEquals(3, events.size)
         assertTrue(events[0] is HotReloadEvent.Watching)
         assertTrue(events[1] is HotReloadEvent.Reloading)
-        val reloaded = events[2] as HotReloadEvent.Reloaded
-        assertEquals(0, reloaded.redefinedCount)
-        assertEquals(UiRefreshMode.NONE, reloaded.uiRefresh)
+        val unchanged = events[2] as HotReloadEvent.Unchanged
+        assertEquals(listOf("MainScreen.kt"), unchanged.files)
     }
 
     @Test
@@ -629,7 +630,7 @@ class HotReloadSessionTest {
             )
             assertTrue(synced)
             assertTrue(syncedLines.any { it.startsWith("[RELOADING]") })
-            assertTrue(syncedLines.any { it.startsWith("[RELOADED] mode=JVMTI_HOT_SWAP classes=1") })
+            assertTrue(syncedLines.any { it.startsWith("[RELOADED] mode=JVMTI_HOT_SWAP redefined=1") })
         } finally {
             session.stop()
             watcherThread.join(3_000L)

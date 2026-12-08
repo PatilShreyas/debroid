@@ -26,6 +26,13 @@ class JvmtiAgentInstaller(
         appId: String,
         classPayloads: List<ClassDexPayload>,
         combinedDexFile: File?
+    ): AgentExecutionResult = applyHotReload(appId, classPayloads, combinedDexFile, 0)
+
+    fun applyHotReload(
+        appId: String,
+        classPayloads: List<ClassDexPayload>,
+        combinedDexFile: File?,
+        addedSyntheticsCount: Int
     ): AgentExecutionResult {
         val abi = cachedAbi ?: detectDeviceAbi().also { detected ->
             if (isSupportedAbi(detected)) {
@@ -41,6 +48,7 @@ class JvmtiAgentInstaller(
             abi = abi,
             classPayloads = classPayloads,
             combinedDexFile = combinedDexFile,
+            addedSyntheticsCount = addedSyntheticsCount,
             includeAgentBinary = appId !in installedAgentApps
         )
         if (shouldRetryWithAgentReinstall(firstAttempt, appId)) {
@@ -50,6 +58,7 @@ class JvmtiAgentInstaller(
                 abi = abi,
                 classPayloads = classPayloads,
                 combinedDexFile = combinedDexFile,
+                addedSyntheticsCount = addedSyntheticsCount,
                 includeAgentBinary = true
             )
         }
@@ -62,11 +71,13 @@ class JvmtiAgentInstaller(
         return error.code == "ATTACH_AGENT_FAILED" || error.code == "RUN_AS_COPY_FAILED"
     }
 
+    @Suppress("LongParameterList")
     private fun executeHotReloadAttempt(
         appId: String,
         abi: String,
         classPayloads: List<ClassDexPayload>,
         combinedDexFile: File?,
+        addedSyntheticsCount: Int,
         includeAgentBinary: Boolean
     ): AgentExecutionResult {
         val hostTempDir = Files.createTempDirectory("debroid_hr_stage").toFile()
@@ -82,6 +93,7 @@ class JvmtiAgentInstaller(
                 hostTempDir = hostTempDir,
                 classPayloads = classPayloads,
                 combinedDexFile = combinedDexFile,
+                addedSyntheticsCount = addedSyntheticsCount,
                 includeAgentBinary = includeAgentBinary
             )
             val pushMs = System.currentTimeMillis() - pushStartMs
@@ -113,12 +125,13 @@ class JvmtiAgentInstaller(
         }
     }
 
-    @Suppress("SpreadOperator")
+    @Suppress("SpreadOperator", "LongParameterList")
     private fun stageAndCopyFilesToApp(
         appId: String,
         hostTempDir: File,
         classPayloads: List<ClassDexPayload>,
         combinedDexFile: File?,
+        addedSyntheticsCount: Int,
         includeAgentBinary: Boolean
     ): AgentExecutionResult.Error? {
         val remoteTmpDir = "/data/local/tmp/debroid_hr_$appId"
@@ -133,15 +146,18 @@ class JvmtiAgentInstaller(
             combinedDexFile.copyTo(stagedCombined, overwrite = true)
             manifestLines.add("combined_dex=$appAgentDir/$combinedName")
         }
+        if (addedSyntheticsCount > 0) {
+            manifestLines.add("added_synthetics=$addedSyntheticsCount")
+        }
 
         var redefineFileIdx = 0
         for (payload in classPayloads) {
-            val isNewSyntheticOrDesugarWrapper = payload.className.contains(SYNTHETIC_MARKER_PREFIX) ||
+            val isNewSyntheticOrDesugarWrapper = payload.isD8Synthetic ||
+                payload.className.contains(SYNTHETIC_MARKER_PREFIX) ||
                 payload.className.startsWith(DESUGAR_LIB_PREFIX)
+            val entryKey = if (payload.isD8Synthetic) "synth_class" else "class"
             if (hasCombinedDex && isNewSyntheticOrDesugarWrapper) {
-                // Brand-new per-reload synthetic lambda classes are never already loaded in ART;
-                // they are loaded via BaseDexClassLoader.addDexPath(combined_dex).
-                manifestLines.add("class=${payload.className}|")
+                manifestLines.add("$entryKey=${payload.className}|")
             } else {
                 val fileName = if (hasCombinedDex) {
                     "redefine_${redefineFileIdx++}.dex"
@@ -149,7 +165,7 @@ class JvmtiAgentInstaller(
                     "cls_${reloadToken}_${redefineFileIdx++}.dex"
                 }
                 payload.dexFile.copyTo(File(hostTempDir, fileName), overwrite = true)
-                manifestLines.add("class=${payload.className}|$appAgentDir/$fileName")
+                manifestLines.add("$entryKey=${payload.className}|$appAgentDir/$fileName")
             }
             appendPayloadMetadataManifestLines(payload, manifestLines)
         }
@@ -284,12 +300,16 @@ class JvmtiAgentInstaller(
                     .getOrDefault(ReloadMode.JVMTI_HOT_SWAP)
                 val ui = runCatching { UiRefreshMode.valueOf(props["ui"].orEmpty()) }
                     .getOrDefault(UiRefreshMode.COMPOSE_HOT_RELOAD)
+                val added = props["added"]?.toIntOrNull() ?: props["new"]?.toIntOrNull() ?: 0
                 AgentExecutionResult.Success(
                     mode = mode,
                     redefinedCount = props["redefined"]?.toIntOrNull() ?: 0,
-                    newClassesCount = props["new"]?.toIntOrNull() ?: 0,
+                    newClassesCount = added,
                     uiRefresh = ui,
-                    runtimeError = runtimeError
+                    runtimeError = runtimeError,
+                    recomposedCount = props["recomposed"]?.toIntOrNull() ?: 0,
+                    stateResetCount = props["state_reset"]?.toIntOrNull() ?: 0,
+                    staticsRerunCount = props["statics_rerun"]?.toIntOrNull() ?: 0
                 )
             }
             "STRUCTURAL_INCOMPATIBLE" -> {

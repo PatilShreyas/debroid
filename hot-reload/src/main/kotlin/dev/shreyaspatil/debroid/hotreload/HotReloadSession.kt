@@ -96,13 +96,17 @@ class HotReloadSession(
                 refresh = config.refresh
             )
             val resolvedVariant = fullLayout.resolveVariant(config.appId, config.variant)
+            val deviceSerial = runCatching { adbManager.getDeviceSerial() }.getOrDefault("default")
+            val devicePatchStore = DevicePatchStore(deviceSerial = deviceSerial, appId = config.appId)
             val preliminaryCompiler = IncrementalDexCompiler(
                 projectRoot = fullLayout.rootDir,
                 variant = resolvedVariant,
                 commandRunner = runner,
                 gradleConfig = fullLayout.resolvedGradleConfig,
                 deviceApkFallbackProvider = { pullInstalledBaseApkFromDevice(adbManager, config.appId) },
-                verboseLogger = logger
+                verboseLogger = logger,
+                devicePatchStore = devicePatchStore,
+                appInstallTimeProvider = { adbManager.getAppLastUpdateTime(config.appId) }
             )
             val appModule = fullLayout.findAppModule(config.appId)
             val cachedAppCp = appModule?.let(preliminaryCompiler::tryLoadCachedAppClasspath).orEmpty()
@@ -371,13 +375,7 @@ class HotReloadSession(
                 return lastPassLines
             }
             return listOf(
-                HotReloadEvent.Reloaded(
-                    mode = ReloadMode.JVMTI_HOT_SWAP,
-                    redefinedCount = 0,
-                    newClassesCount = 0,
-                    uiRefresh = UiRefreshMode.NONE,
-                    durationMs = 0L
-                ).formatPlainText()
+                HotReloadEvent.Unchanged(files = emptyList(), durationMs = 0L).formatPlainText()
             )
         }
     }
@@ -474,6 +472,9 @@ class HotReloadSession(
             is CompilationOutcome.Failure -> {
                 onEvent(HotReloadEvent.CompileError(outcome.module, outcome.diagnostic, outcome.compileMs))
             }
+            is CompilationOutcome.ToolError -> {
+                onEvent(HotReloadEvent.Error(outcome.code, outcome.message))
+            }
             is CompilationOutcome.StructuralIncompatible -> {
                 handleFallback(
                     reason = outcome.reason,
@@ -485,13 +486,10 @@ class HotReloadSession(
             is CompilationOutcome.Success -> {
                 if (outcome.classPayloads.isEmpty()) {
                     onEvent(
-                        HotReloadEvent.Reloaded(
-                            mode = ReloadMode.JVMTI_HOT_SWAP,
-                            redefinedCount = 0,
-                            newClassesCount = 0,
-                            uiRefresh = UiRefreshMode.NONE,
+                        HotReloadEvent.Unchanged(
+                            files = fileNames,
                             durationMs = System.currentTimeMillis() - startMs,
-                            phaseTimings = ReloadPhaseTimings(diffMs = outcome.diffMs)
+                            diffMs = outcome.diffMs
                         )
                     )
                     return
@@ -585,6 +583,9 @@ class HotReloadSession(
                     )
                 )
             }
+            is CompilationOutcome.ToolError -> {
+                onEvent(HotReloadEvent.Error(compileOutcome.code, compileOutcome.message))
+            }
             is CompilationOutcome.StructuralIncompatible -> {
                 handleFallback(
                     reason = compileOutcome.reason,
@@ -598,17 +599,11 @@ class HotReloadSession(
                     tracker.commitChanges(changes)
                     recordSessionModifiedFiles(changes)
                     onEvent(
-                        HotReloadEvent.Reloaded(
-                            mode = ReloadMode.JVMTI_HOT_SWAP,
-                            redefinedCount = 0,
-                            newClassesCount = 0,
-                            uiRefresh = UiRefreshMode.NONE,
+                        HotReloadEvent.Unchanged(
+                            files = fileNames,
                             durationMs = System.currentTimeMillis() - startMs,
-                            phaseTimings = ReloadPhaseTimings(
-                                compileMs = compileOutcome.compileMs,
-                                dependentsMs = compileOutcome.dependentsMs,
-                                diffMs = compileOutcome.diffMs
-                            )
+                            compileMs = compileOutcome.compileMs,
+                            diffMs = compileOutcome.diffMs
                         )
                     )
                     return
@@ -626,15 +621,25 @@ class HotReloadSession(
         startMs: Long,
         onEvent: (HotReloadEvent) -> Unit
     ) {
-        val agentRes = agentInstaller.applyHotReload(
-            appId = config.appId,
-            classPayloads = compileOutcome.classPayloads,
-            combinedDexFile = compileOutcome.combinedDexFile
-        )
+        val agentRes = if (compileOutcome.addedSyntheticsCount > 0) {
+            agentInstaller.applyHotReload(
+                appId = config.appId,
+                classPayloads = compileOutcome.classPayloads,
+                combinedDexFile = compileOutcome.combinedDexFile,
+                addedSyntheticsCount = compileOutcome.addedSyntheticsCount
+            )
+        } else {
+            agentInstaller.applyHotReload(
+                appId = config.appId,
+                classPayloads = compileOutcome.classPayloads,
+                combinedDexFile = compileOutcome.combinedDexFile
+            )
+        }
         val durationMs = System.currentTimeMillis() - startMs
 
         when (agentRes) {
             is AgentExecutionResult.Success -> {
+                compiler.commitAppliedPatchesToDeviceStore()
                 if (!changes.isEmpty()) {
                     tracker.commitChanges(changes)
                     recordSessionModifiedFiles(changes)
@@ -648,9 +653,30 @@ class HotReloadSession(
                     applyMs = agentRes.applyMs
                 )
                 verboseLogger?.log(
-                    "reload applied: mode=${agentRes.mode} classes=${agentRes.redefinedCount} " +
-                        "new=${agentRes.newClassesCount} duration=${durationMs}ms${timings.formatSuffix()}"
+                    "reload applied: mode=${agentRes.mode} redefined=${agentRes.redefinedCount} " +
+                        "added=${agentRes.newClassesCount} recomposed=${agentRes.recomposedCount} " +
+                        "state_reset=${agentRes.stateResetCount} statics_rerun=${agentRes.staticsRerunCount} " +
+                        "duration=${durationMs}ms${timings.formatSuffix()}"
                 )
+                val agentErr = agentRes.runtimeError
+                if (agentErr != null) {
+                    onEvent(HotReloadEvent.RuntimeError(agentErr, kind = RuntimeErrorKind.RECOVERED))
+                    return
+                }
+                val logcatErr = checkUncaughtProcessCrash(pid, fileNames.toSet())
+                if (logcatErr != null) {
+                    val processStillAlive = adbManager.findPid(config.appId).getOrNull() == pid
+                    val kind = if (processStillAlive) RuntimeErrorKind.RECOVERED else RuntimeErrorKind.CRASHED
+                    onEvent(
+                        HotReloadEvent.RuntimeError(
+                            error = logcatErr,
+                            kind = kind,
+                            willReapplyOnRelaunch = kind == RuntimeErrorKind.CRASHED &&
+                                sessionModifiedFilesByModule.isNotEmpty()
+                        )
+                    )
+                    return
+                }
                 onEvent(
                     HotReloadEvent.Reloaded(
                         mode = agentRes.mode,
@@ -658,13 +684,12 @@ class HotReloadSession(
                         newClassesCount = agentRes.newClassesCount,
                         uiRefresh = agentRes.uiRefresh,
                         durationMs = durationMs,
-                        phaseTimings = timings
+                        phaseTimings = timings,
+                        recomposedCount = agentRes.recomposedCount,
+                        stateResetCount = agentRes.stateResetCount,
+                        staticsRerunCount = agentRes.staticsRerunCount
                     )
                 )
-                val runtimeError = agentRes.runtimeError ?: checkUncaughtProcessCrash(pid, fileNames.toSet())
-                if (runtimeError != null) {
-                    onEvent(HotReloadEvent.RuntimeError(runtimeError))
-                }
             }
             is AgentExecutionResult.StructuralIncompatible -> {
                 handleFallback(
@@ -678,7 +703,13 @@ class HotReloadSession(
                 val crashError = checkUncaughtProcessCrash(pid, fileNames.toSet())
                 if (crashError != null) {
                     tracker.commitChanges(changes)
-                    onEvent(HotReloadEvent.RuntimeError(crashError))
+                    onEvent(
+                        HotReloadEvent.RuntimeError(
+                            error = crashError,
+                            kind = RuntimeErrorKind.CRASHED,
+                            willReapplyOnRelaunch = sessionModifiedFilesByModule.isNotEmpty() || !changes.isEmpty()
+                        )
+                    )
                 } else {
                     onEvent(HotReloadEvent.Error(agentRes.code, agentRes.message))
                 }
@@ -871,6 +902,7 @@ class HotReloadSession(
             activePid = newPid
             seedExistingCrashBaseline(newPid)
         }
+        compiler.resetToApkBaseline()
         compiler.snapshotModuleClasses(layout.modules)
         tracker.commitChanges(changes)
         val durationMs = System.currentTimeMillis() - startMs

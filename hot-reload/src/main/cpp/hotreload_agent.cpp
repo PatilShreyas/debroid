@@ -21,6 +21,7 @@ namespace {
 struct ClassPayload {
     std::string binary_name;
     std::string dex_path;
+    bool is_d8_synthetic;
 };
 
 struct StaticFieldUpdate {
@@ -162,21 +163,26 @@ bool is_framework_class_name(const char* cname) {
 
 std::string sanitize_single_line(const std::string& raw) {
     std::string out;
-    out.reserve(raw.size());
-    bool last_was_space = true;
-    for (char c : raw) {
-        if (c == '\r' || c == '\n' || c == '\t') {
-            if (!last_was_space) {
-                out.push_back(' ');
-                last_was_space = true;
-            }
-        } else {
-            out.push_back(c);
-            last_was_space = (c == ' ');
+    out.reserve(raw.size() + 16);
+    std::istringstream iss(raw);
+    std::string line;
+    bool first = true;
+    while (std::getline(iss, line)) {
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t' || line[start] == '\r')) {
+            start++;
         }
-    }
-    while (!out.empty() && out.back() == ' ') {
-        out.pop_back();
+        size_t end = line.size();
+        while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r')) {
+            end--;
+        }
+        if (end > start) {
+            if (!first) {
+                out += " | ";
+            }
+            out.append(line, start, end - start);
+            first = false;
+        }
     }
     return out;
 }
@@ -500,9 +506,11 @@ int clear_stale_lambda_slots(
     const std::vector<jint>& changed_scope_keys,
     const std::vector<std::string>& invalidate_all_scope_classes,
     bool allow_fallback,
-    bool* out_comp_matched
+    bool* out_comp_matched,
+    int* out_state_reset_count
 ) {
     if (out_comp_matched) *out_comp_matched = false;
+    if (out_state_reset_count) *out_state_reset_count = 0;
     if (!comp || !comp_cls || !empty_slot_obj) return 0;
 
     jfieldID slot_table_fid = env->GetFieldID(comp_cls, "slotTable", "Landroidx/compose/runtime/SlotTable;");
@@ -779,6 +787,10 @@ int clear_stale_lambda_slots(
             ? matched_scope_groups
             : (allow_fallback ? all_app_scope_groups : matched_scope_groups);
 
+    if (out_state_reset_count) {
+        *out_state_reset_count = static_cast<int>(reset_remember_scope_groups.size());
+    }
+
     int extra_cleared_slots = 0;
     if (!target_scope_groups.empty() && g_ptr) {
         jclass state_cls = load_app_class(
@@ -845,15 +857,14 @@ int clear_stale_lambda_slots(
             jint g_size = g_ptr[g * 5 + 3];
             bool is_node_group = (key == 125 || (info & 0x40000000) != 0);
 
-            bool skip_group = false;
-            for (jint app_scope_g : all_app_scope_groups) {
-                if (g == app_scope_g || (!is_node_group && app_scope_g > g && app_scope_g < g + g_size)) {
-                    skip_group = true;
-                    break;
-                }
+            // Never bash the restart scope group itself so Compose keeps its anchor and re-invokes its block.
+            if (contains_int(reset_remember_scope_groups, g)) {
+                continue;
             }
-            if (skip_group) continue;
 
+            // When a scope is explicitly reset (remember change, composable call structure change, or
+            // LazyListScope/LazyGridScope/LazyStaggeredGridScope builder change), ALWAYS bash its direct
+            // child groups (including LazyColumn/LazyRow/LazyGrid) so Compose disposes and recreates them.
             bool parent_resets_remember = contains_int(reset_remember_scope_groups, parent) ||
                                           contains_int(reset_scope_keys, key);
             if (parent_resets_remember) {
@@ -885,6 +896,15 @@ int clear_stale_lambda_slots(
                 }
                 continue;
             }
+
+            bool skip_group = false;
+            for (jint app_scope_g : all_app_scope_groups) {
+                if (g == app_scope_g || (!is_node_group && app_scope_g > g && app_scope_g < g + g_size)) {
+                    skip_group = true;
+                    break;
+                }
+            }
+            if (skip_group) continue;
 
             // Bash any direct UI child group (ReusableComposeNode key==125 or any group with LayoutNodes)
             // while keeping top-level non-UI state hook groups (nodeCount == 0) and child restart scopes intact.
@@ -1231,10 +1251,16 @@ bool trigger_compose_hot_reload(
     const std::vector<jint>& changed_scope_keys,
     const std::vector<std::string>& invalidate_all_scope_classes,
     bool* out_matched_any_scope,
-    jlong* out_initial_change_count
+    jlong* out_initial_change_count,
+    int* out_recomposed_count,
+    int* out_state_reset_count
 ) {
     bool triggered = false;
+    int recomposed_count = 0;
+    int state_reset_count = 0;
     if (out_matched_any_scope) *out_matched_any_scope = false;
+    if (out_recomposed_count) *out_recomposed_count = 0;
+    if (out_state_reset_count) *out_state_reset_count = 0;
 
     jlong initial_change_count = 0;
     query_recomposer_work_state(env, class_loader, load_class_mid, &initial_change_count);
@@ -1372,6 +1398,7 @@ bool trigger_compose_hot_reload(
                                 if (!comp) continue;
                                 jclass comp_cls = env->GetObjectClass(comp);
                                 bool comp_matched = false;
+                                int comp_state_resets = 0;
 
                                 int cleared_slots = clear_stale_lambda_slots(
                                     env,
@@ -1391,29 +1418,43 @@ bool trigger_compose_hot_reload(
                                     changed_scope_keys,
                                     invalidate_all_scope_classes,
                                     false,
-                                    &comp_matched
+                                    &comp_matched,
+                                    &comp_state_resets
                                 );
                                 if (cleared_slots > 0) {
                                     LOGI("Cleared %d stale cached slot(s) in CompositionImpl", cleared_slots);
                                 }
                                 if (comp_matched) {
                                     any_comp_matched = true;
+                                    state_reset_count += comp_state_resets;
                                     if (out_matched_any_scope) *out_matched_any_scope = true;
-                                    invalidate_single_composition(env, comp, comp_cls, &triggered);
+                                    bool single_triggered = false;
+                                    invalidate_single_composition(env, comp, comp_cls, &single_triggered);
+                                    if (single_triggered) {
+                                        triggered = true;
+                                        recomposed_count++;
+                                    }
                                 }
                                 env->DeleteLocalRef(comp_cls);
                                 env->DeleteLocalRef(comp);
                             }
 
-                            // Pass 2 (Fallback): If no composition matched directly (e.g., data class or interface
-                            // helper edited), invalidate compositions in-place without bashing SlotTable groups so all
-                            // existing remember state across the app is preserved.
-                            if (!any_comp_matched) {
+                            // Pass 2 (Fallback): Only when non-composable helpers/data classes were edited
+                            // (no specific composable scope keys targeted) and no composition matched directly,
+                            // invalidate compositions in-place without bashing SlotTable groups.
+                            bool targeted_specific_composables =
+                                !changed_scope_keys.empty() || !reset_scope_keys.empty();
+                            if (!any_comp_matched && !targeted_specific_composables) {
                                 for (jint i = 0; i < count; i++) {
                                     jobject comp = env->CallObjectMethod(comps_list, get_mid, i);
                                     if (!comp) continue;
                                     jclass comp_cls = env->GetObjectClass(comp);
-                                    invalidate_single_composition(env, comp, comp_cls, &triggered);
+                                    bool single_triggered = false;
+                                    invalidate_single_composition(env, comp, comp_cls, &single_triggered);
+                                    if (single_triggered) {
+                                        triggered = true;
+                                        recomposed_count++;
+                                    }
                                     env->DeleteLocalRef(comp_cls);
                                     env->DeleteLocalRef(comp);
                                 }
@@ -1460,6 +1501,8 @@ bool trigger_compose_hot_reload(
         env->DeleteLocalRef(hot_reloader_kt);
     }
 
+    if (out_recomposed_count) *out_recomposed_count = recomposed_count;
+    if (out_state_reset_count) *out_state_reset_count = state_reset_count;
     if (empty_slot_obj) env->DeleteLocalRef(empty_slot_obj);
     if (composable_lambda_cls) env->DeleteLocalRef(composable_lambda_cls);
     if (kotlin_func_cls) env->DeleteLocalRef(kotlin_func_cls);
@@ -1988,6 +2031,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     std::vector<jint> changed_scope_keys;
     std::vector<std::string> invalidate_all_scope_classes;
     std::vector<StaticFieldUpdate> static_field_updates;
+    int added_synthetics_delta = 0;
 
     std::ifstream manifest_file(manifest_path);
     if (!manifest_file.is_open()) {
@@ -2002,13 +2046,23 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
         }
         if (line.rfind("combined_dex=", 0) == 0) {
             combined_dex_path = line.substr(13);
+        } else if (line.rfind("added_synthetics=", 0) == 0) {
+            added_synthetics_delta = static_cast<int>(strtol(line.substr(17).c_str(), nullptr, 10));
         } else if (line.rfind("class=", 0) == 0) {
             std::string class_info = line.substr(6);
             size_t pipe_pos = class_info.find('|');
             if (pipe_pos != std::string::npos) {
                 std::string name = class_info.substr(0, pipe_pos);
                 std::string path = class_info.substr(pipe_pos + 1);
-                class_payloads.push_back({name, path});
+                class_payloads.push_back({name, path, false});
+            }
+        } else if (line.rfind("synth_class=", 0) == 0) {
+            std::string class_info = line.substr(12);
+            size_t pipe_pos = class_info.find('|');
+            if (pipe_pos != std::string::npos) {
+                std::string name = class_info.substr(0, pipe_pos);
+                std::string path = class_info.substr(pipe_pos + 1);
+                class_payloads.push_back({name, path, true});
             }
         } else if (line.rfind("reinit_clinit=", 0) == 0) {
             reinit_clinit_classes.push_back(line.substr(14));
@@ -2137,11 +2191,13 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
 
     for (const auto& payload : class_payloads) {
         if (payload.dex_path.empty()) {
-            new_classes_count++;
+            if (!payload.is_d8_synthetic) {
+                new_classes_count++;
+            }
             continue;
         }
         jclass loaded_cls = nullptr;
-        if (class_loader && find_loaded_class_mid) {
+        if (!payload.is_d8_synthetic && class_loader && find_loaded_class_mid) {
             jstring jname = env->NewStringUTF(payload.binary_name.c_str());
             loaded_cls = static_cast<jclass>(env->CallObjectMethod(class_loader, find_loaded_class_mid, jname));
             if (env->ExceptionCheck()) {
@@ -2154,12 +2210,15 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
         if (loaded_cls != nullptr) {
             loaded_classes.push_back({loaded_cls, payload.binary_name, payload.dex_path});
         } else {
-            new_classes_count++;
+            if (!payload.is_d8_synthetic) {
+                new_classes_count++;
+            }
             if (!contains_str(new_dex_paths, payload.dex_path)) {
                 new_dex_paths.push_back(payload.dex_path);
             }
         }
     }
+    int total_added_count = new_classes_count + (added_synthetics_delta > 0 ? added_synthetics_delta : 0);
 
     // Add new classes dex path(s) to BaseDexClassLoader (supports per-class dex list or combined_dex)
     std::string dex_paths_to_add;
@@ -2289,6 +2348,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     bool has_composable_singleton_edit = false;
     std::vector<std::string> redefined_prefixes;
     std::vector<std::string> edited_vm_names;
+    std::vector<std::string> statics_rerun_classes;
     std::string runtime_error;
 
     // Re-run <clinit> on any redefined ComposableSingletons$ classes or classes with changed
@@ -2330,6 +2390,9 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
                     }
                     LOGE("Exception re-running <clinit> on %s", item.binary_name.c_str());
                 } else {
+                    if (!contains_str(statics_rerun_classes, item.binary_name)) {
+                        statics_rerun_classes.push_back(item.binary_name);
+                    }
                     LOGI("Re-initialized <clinit> on %s", item.binary_name.c_str());
                 }
             }
@@ -2406,6 +2469,9 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
         }
         if (target_cls) {
             apply_static_field_update(env, target_cls, u);
+            if (!contains_str(statics_rerun_classes, u.class_name)) {
+                statics_rerun_classes.push_back(u.class_name);
+            }
             if (owned_ref) {
                 env->DeleteLocalRef(target_cls);
             }
@@ -2416,6 +2482,8 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     std::string ui_mode = "NONE";
     bool matched_compose_scope = false;
     jlong initial_change_count = 0;
+    int recomposed_count = 0;
+    int state_reset_count = 0;
 
     if (activity_or_view_edited && trigger_activity_recreate(env, activity_thread_cls)) {
         ui_mode = "ACTIVITY_RECREATE";
@@ -2430,7 +2498,9 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
             changed_scope_keys,
             invalidate_all_scope_classes,
             &matched_compose_scope,
-            &initial_change_count
+            &initial_change_count,
+            &recomposed_count,
+            &state_reset_count
         );
         if (composeSuccess) {
             ui_mode = "COMPOSE_HOT_RELOAD";
@@ -2452,9 +2522,12 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 
     const char* mode_str = used_structural ? "JVMTI_STRUCTURAL_SWAP" : "JVMTI_HOT_SWAP";
-    char buffer[256];
-    snprintf(buffer, sizeof(buffer), "status=OK mode=%s redefined=%d new=%d ui=%s\n",
-             mode_str, redefined_count, new_classes_count, ui_mode.c_str());
+    int statics_rerun_count = static_cast<int>(statics_rerun_classes.size());
+    char buffer[384];
+    snprintf(buffer, sizeof(buffer),
+             "status=OK mode=%s redefined=%d added=%d ui=%s recomposed=%d state_reset=%d statics_rerun=%d\n",
+             mode_str, redefined_count, total_added_count, ui_mode.c_str(),
+             recomposed_count, state_reset_count, statics_rerun_count);
     std::string base_result(buffer);
 
     for (auto& entry : loaded_classes) {

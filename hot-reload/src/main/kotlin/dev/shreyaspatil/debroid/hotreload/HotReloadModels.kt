@@ -39,7 +39,8 @@ data class ClassDexPayload(
     val resetScope: Boolean = false,
     val changedScopeKeys: Set<Int> = emptySet(),
     val invalidateAllClassScopes: Boolean = true,
-    val staticFieldUpdates: List<StaticFieldUpdate> = emptyList()
+    val staticFieldUpdates: List<StaticFieldUpdate> = emptyList(),
+    val isD8Synthetic: Boolean = false
 )
 
 data class StartupPhaseTimings(
@@ -67,7 +68,8 @@ sealed class CompilationOutcome {
         val compileMs: Long = 0L,
         val dependentsMs: Long = 0L,
         val diffMs: Long = 0L,
-        val dexMs: Long = 0L
+        val dexMs: Long = 0L,
+        val addedSyntheticsCount: Int = 0
     ) : CompilationOutcome()
 
     data class StructuralIncompatible(
@@ -81,6 +83,19 @@ sealed class CompilationOutcome {
         val diagnostic: String,
         val compileMs: Long = 0L
     ) : CompilationOutcome()
+
+    data class ToolError(
+        val code: String,
+        val message: String,
+        val compileMs: Long = 0L,
+        val diffMs: Long = 0L,
+        val dexMs: Long = 0L
+    ) : CompilationOutcome()
+}
+
+enum class RuntimeErrorKind {
+    RECOVERED,
+    CRASHED
 }
 
 enum class ReloadMode {
@@ -104,7 +119,10 @@ sealed class AgentExecutionResult {
         val uiRefresh: UiRefreshMode,
         val runtimeError: String? = null,
         val pushMs: Long = 0L,
-        val applyMs: Long = 0L
+        val applyMs: Long = 0L,
+        val recomposedCount: Int = 0,
+        val stateResetCount: Int = 0,
+        val staticsRerunCount: Int = 0
     ) : AgentExecutionResult()
 
     data class StructuralIncompatible(
@@ -152,12 +170,31 @@ sealed class HotReloadEvent {
         val newClassesCount: Int,
         val uiRefresh: UiRefreshMode,
         val durationMs: Long,
-        val phaseTimings: ReloadPhaseTimings? = null
+        val phaseTimings: ReloadPhaseTimings? = null,
+        val recomposedCount: Int = 0,
+        val stateResetCount: Int = 0,
+        val staticsRerunCount: Int = 0
     ) : HotReloadEvent() {
         override fun formatPlainText(): String {
-            val base = "[RELOADED] mode=${mode.name} classes=$redefinedCount new_classes=$newClassesCount " +
-                "ui=${uiRefresh.name} duration=${durationMs}ms"
+            val base = "[RELOADED] mode=${mode.name} redefined=$redefinedCount added=$newClassesCount " +
+                "ui=${uiRefresh.name} recomposed=$recomposedCount state_reset=$stateResetCount " +
+                "statics_rerun=$staticsRerunCount duration=${durationMs}ms"
             return if (phaseTimings != null) base + phaseTimings.formatSuffix() else base
+        }
+    }
+
+    data class Unchanged(
+        val files: List<String>,
+        val durationMs: Long? = null,
+        val compileMs: Long? = null,
+        val diffMs: Long? = null
+    ) : HotReloadEvent() {
+        override fun formatPlainText(): String {
+            val sb = StringBuilder("[UNCHANGED] files=[${files.joinToString(", ")}]")
+            if (durationMs != null) sb.append(" duration=${durationMs}ms")
+            if (compileMs != null) sb.append(" compile=$compileMs")
+            if (diffMs != null) sb.append(" diff=$diffMs")
+            return sb.toString()
         }
     }
 
@@ -168,15 +205,27 @@ sealed class HotReloadEvent {
     ) : HotReloadEvent() {
         override fun formatPlainText(): String {
             val timingPart = if (compileMs != null) " compile=$compileMs" else ""
-            return "[COMPILE_ERROR] module=$module$timingPart $diagnostic"
+            return "[COMPILE_ERROR] module=$module$timingPart ${formatSingleLineErrorMessage(diagnostic)}"
         }
     }
 
     data class RuntimeError(
-        val error: String
+        val error: String,
+        val kind: RuntimeErrorKind = RuntimeErrorKind.RECOVERED,
+        val willReapplyOnRelaunch: Boolean = false
     ) : HotReloadEvent() {
-        override fun formatPlainText(): String =
-            "[RUNTIME_ERROR] $error"
+        override fun formatPlainText(): String {
+            val clean = formatSingleLineErrorMessage(error)
+            val kindLabel = when (kind) {
+                RuntimeErrorKind.RECOVERED -> "recovered"
+                RuntimeErrorKind.CRASHED -> if (willReapplyOnRelaunch) {
+                    "crashed (watcher will reapply edits on relaunch)"
+                } else {
+                    "crashed"
+                }
+            }
+            return "[RUNTIME_ERROR] $kindLabel $clean"
+        }
     }
 
     data class FallbackReinstall(
@@ -197,7 +246,7 @@ sealed class HotReloadEvent {
         val message: String
     ) : HotReloadEvent() {
         override fun formatPlainText(): String =
-            "[ERROR] code=$code message=$message"
+            "[ERROR] code=$code message=${formatSingleLineErrorMessage(message)}"
     }
 
     data class Stopped(
@@ -206,4 +255,11 @@ sealed class HotReloadEvent {
         override fun formatPlainText(): String =
             "[STOPPED] app=$appId"
     }
+}
+
+internal fun formatSingleLineErrorMessage(raw: String): String {
+    return raw.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .joinToString(" | ")
 }

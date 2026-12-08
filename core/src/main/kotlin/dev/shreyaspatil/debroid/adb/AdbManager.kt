@@ -198,6 +198,23 @@ class AdbManager(
 
     fun runAs(appId: String, vararg args: String): Result<String> = runAdb("shell", "run-as", appId, *args)
 
+    fun getDeviceSerial(): String {
+        val raw = runAdb("get-serialno").getOrNull()?.trim().orEmpty()
+        return raw.takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) } ?: "default"
+    }
+
+    fun getAppLastUpdateTime(appId: String): String? {
+        val output = runAdb("shell", "dumpsys", "package", appId).getOrNull() ?: return null
+        for (rawLine in output.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("lastUpdateTime=")) {
+                val value = trimmed.removePrefix("lastUpdateTime=").trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return null
+    }
+
     fun restartApp(appId: String): Result<Unit> {
         val stopResult = runAdb("shell", "am", "force-stop", appId)
         if (stopResult.isFailure) {
