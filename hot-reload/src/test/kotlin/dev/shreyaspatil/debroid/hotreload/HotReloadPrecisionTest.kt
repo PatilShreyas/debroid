@@ -15,6 +15,9 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
+import dev.shreyaspatil.debroid.adb.AdbManager
+import dev.shreyaspatil.debroid.adb.CommandRunner
+import io.mockk.every
 import io.mockk.mockk
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -70,63 +73,64 @@ class HotReloadPrecisionTest {
             DexSyntheticRewriter.extractSyntheticProfilesFromDex(runSynth1, owner)
 
         // New patch:
-        // - Lambda0 changed body (const 2 -> const 9), same shape -> should REDEFINE Lambda1 in place!
-        // - Lambda1 has identical body to old Lambda0 (const 1) despite shifted number -> should DROP & remap to Lambda0!
-        // - Lambda2 is brand-new with a captured field -> should be ADDED as Lambda2$hr5!
-        val patchSynth0Changed = buildSynthClassDex(
+        // - Lambda0 changed body (const 1 -> const 5), same shape & own unclaimed name -> should REDEFINE Lambda0!
+        // - Lambda1 has identical body to running Lambda1 (const 2) -> should DROP!
+        // - Lambda2 has identical body to running Lambda0? No, let's test shifted unchanged Lambda2 -> running Lambda1
+        //   while Lambda0 is changed in-place (own name), and Lambda3 is brand new!
+        val patchSynth0ChangedOwnName = buildSynthClassDex(
             typeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda0;",
             returnConst = 5,
             extraField = false
         )
-        val patchSynth1UnchangedShifted = buildSynthClassDex(
-            typeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda1;",
-            returnConst = 1,
+        val patchSynth2UnchangedShifted = buildSynthClassDex(
+            typeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda2;",
+            returnConst = 2,
             extraField = false
         )
-        val patchSynth2BrandNew = buildSynthClassDex(
-            typeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda2;",
+        val patchSynth3BrandNew = buildSynthClassDex(
+            typeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda3;",
             returnConst = 3,
             extraField = true
         )
         val hostDex = buildHostReferencingSynthDex(
             hostDesc = "Lcom/example/ListScreenKt;",
-            fieldTypeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda1;"
+            fieldTypeDesc = "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda2;"
         )
 
         val res = DexSyntheticRewriter.rewriteBatch(
             dexBytesByRawClass = mapOf(
                 owner to hostDex,
-                "$owner\$\$ExternalSyntheticLambda0" to patchSynth0Changed,
-                "$owner\$\$ExternalSyntheticLambda1" to patchSynth1UnchangedShifted,
-                "$owner\$\$ExternalSyntheticLambda2" to patchSynth2BrandNew
+                "$owner\$\$ExternalSyntheticLambda0" to patchSynth0ChangedOwnName,
+                "$owner\$\$ExternalSyntheticLambda2" to patchSynth2UnchangedShifted,
+                "$owner\$\$ExternalSyntheticLambda3" to patchSynth3BrandNew
             ),
             generation = 5,
             runningSyntheticsProvider = { if (it == owner) runningProfiles else emptyList() }
         )
 
-        // Lambda1 matched running Lambda0 by contentHash -> DROPPED!
-        assertEquals(setOf("$owner\$\$ExternalSyntheticLambda1"), res.droppedSyntheticRawClasses)
-        assertFalse("$owner\$\$ExternalSyntheticLambda1" in res.rewrittenDexByRawClass)
+        // Lambda2 matched running Lambda1 by contentHash -> DROPPED!
+        assertEquals(setOf("$owner\$\$ExternalSyntheticLambda2"), res.droppedSyntheticRawClasses)
+        assertFalse("$owner\$\$ExternalSyntheticLambda2" in res.rewrittenDexByRawClass)
 
-        // Host reference to Lambda1 was rewritten to running Lambda0!
+        // Host reference to Lambda2 was rewritten to running Lambda1!
         val rewrittenHost = DexSyntheticRewriter.parseDexOrNull(res.rewrittenDexByRawClass[owner]!!)!!
         assertEquals(
-            "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda0;",
+            "Lcom/example/ListScreenKt\$\$ExternalSyntheticLambda1;",
             rewrittenHost.classes.single().staticFields.single().type
         )
 
-        // Lambda0 matched unclaimed running Lambda1 by shapeSignature -> REDEFINED under Lambda1!
+        // Lambda0 matched its own unclaimed running Lambda0 by shapeSignature -> REDEFINED under Lambda0!
         assertEquals(setOf("$owner\$\$ExternalSyntheticLambda0"), res.redefinedSyntheticRawClasses)
         assertEquals(
-            "$owner\$\$ExternalSyntheticLambda1",
+            "$owner\$\$ExternalSyntheticLambda0",
             res.finalClassNameByRawClass["$owner\$\$ExternalSyntheticLambda0"]
         )
 
-        // Only Lambda2 was brand new -> ADDED with $hr5!
-        assertEquals(setOf("$owner\$\$ExternalSyntheticLambda2"), res.addedSyntheticRawClasses)
+        // Only Lambda3 was brand new -> ADDED with $hr5!
+        assertEquals(setOf("$owner\$\$ExternalSyntheticLambda3"), res.addedSyntheticRawClasses)
         assertEquals(
-            "$owner\$\$ExternalSyntheticLambda2\$hr5",
-            res.finalClassNameByRawClass["$owner\$\$ExternalSyntheticLambda2"]
+            "$owner\$\$ExternalSyntheticLambda3\$hr5",
+            res.finalClassNameByRawClass["$owner\$\$ExternalSyntheticLambda3"]
         )
     }
 
@@ -171,6 +175,267 @@ class HotReloadPrecisionTest {
 
         val parsed = session.parseCrashLogForPid(frameworkOnlyLogcat, pid = 9999, changedFileNames = setOf("Screen.kt"))
         assertEquals("IllegalStateException: Boom", parsed)
+    }
+
+    @Test
+    fun `fixed runtime error is not re-reported from stale logcat and repeated throw is reported again`() {
+        File(tempDir, "settings.gradle.kts").writeText("include(\":app\")")
+        val appDir = File(tempDir, "app").apply { mkdirs() }
+        File(appDir, "build.gradle.kts").writeText("plugins { id(\"com.android.application\") }")
+        val screenKt = File(appDir, "src/main/kotlin/ListScreen.kt").apply {
+            parentFile.mkdirs()
+            writeText("fun ListScreen() = 0")
+        }
+
+        val staleComposeBlock = """
+            12-08 16:38:00.100 9999 9999 E ComposeInternal: Error was captured in composition
+            12-08 16:38:00.101 9999 9999 E ComposeInternal: java.lang.IllegalStateException: hr boom
+            12-08 16:38:00.102 9999 9999 E ComposeInternal: 	at androidx.compose.runtime.internal.ComposableLambdaImpl.invoke(ComposableLambda.kt:130)
+        """.trimIndent()
+
+        var timeSeq = 0
+        val adbManager = mockk<AdbManager>(relaxed = true)
+        every { adbManager.isAppDebuggable("com.example.app") } returns Result.success(true)
+        every { adbManager.findPid("com.example.app") } returns Result.success(9999)
+        every { adbManager.runShell("date '+%m-%d %H:%M:%S.000'") } answers {
+            timeSeq++
+            Result.success("12-08 16:38:0$timeSeq.000")
+        }
+        // Logcat -t 150 still holds the stale ComposeInternal block from the earlier throw,
+        // while logcat -T '<sinceTime>' returns empty for a clean reload!
+        every { adbManager.runShell("logcat", "-b", "main,crash", "-d", "-t", any()) } returns
+            Result.success(staleComposeBlock)
+        every { adbManager.runShell(match { it.startsWith("logcat -b main,crash -d -T ") }) } returns
+            Result.success("")
+
+        val dexFile = File(tempDir, "redefine_0.dex").apply { writeBytes(byteArrayOf(1)) }
+        val compiler = mockk<IncrementalDexCompiler>(relaxed = true)
+        every { compiler.compileAndDex(any(), any()) } returns CompilationOutcome.Success(
+            classPayloads = listOf(ClassDexPayload("ListScreenKt", dexFile)),
+            combinedDexFile = null
+        )
+
+        var agentCall = 0
+        val installer = mockk<JvmtiAgentInstaller>()
+        every { installer.applyHotReload("com.example.app", any(), any()) } answers {
+            agentCall++
+            if (agentCall == 1 || agentCall == 3) {
+                AgentExecutionResult.Success(
+                    mode = ReloadMode.JVMTI_HOT_SWAP,
+                    redefinedCount = 1,
+                    newClassesCount = 0,
+                    uiRefresh = UiRefreshMode.COMPOSE_HOT_RELOAD,
+                    runtimeError = "IllegalStateException: hr boom (ListScreen.kt:352)"
+                )
+            } else {
+                AgentExecutionResult.Success(
+                    mode = ReloadMode.JVMTI_HOT_SWAP,
+                    redefinedCount = 1,
+                    newClassesCount = 0,
+                    uiRefresh = UiRefreshMode.COMPOSE_HOT_RELOAD,
+                    runtimeError = null
+                )
+            }
+        }
+
+        val layout = GradleProjectScanner.scan(tempDir)
+        val tracker = SourceChangeTracker(layout).apply { initializeBaseline() }
+        val session = HotReloadSession(
+            config = HotReloadConfig(appId = "com.example.app", projectDir = tempDir, once = true),
+            adbManager = adbManager,
+            layout = layout,
+            tracker = tracker,
+            compiler = compiler,
+            agentInstaller = installer
+        )
+
+        // Save 1: throw -> [RUNTIME_ERROR] recovered ...
+        screenKt.writeText("fun ListScreen() { error(\"hr boom\") }")
+        screenKt.setLastModified(screenKt.lastModified() + 2_000L)
+        val events1 = mutableListOf<HotReloadEvent>()
+        session.run { events1.add(it) }
+        assertTrue(events1.last() is HotReloadEvent.RuntimeError)
+
+        // Save 2: remove throw -> MUST emit [RELOADED], NOT stale [RUNTIME_ERROR]!
+        screenKt.writeText("fun ListScreen() = 1")
+        screenKt.setLastModified(screenKt.lastModified() + 4_000L)
+        val events2 = mutableListOf<HotReloadEvent>()
+        session.run { events2.add(it) }
+        assertTrue(events2.last() is HotReloadEvent.Reloaded, "Expected [RELOADED], got ${events2.last()}")
+
+        // Save 3: throw again -> MUST report [RUNTIME_ERROR] again!
+        screenKt.writeText("fun ListScreen() { error(\"hr boom\") }")
+        screenKt.setLastModified(screenKt.lastModified() + 6_000L)
+        val events3 = mutableListOf<HotReloadEvent>()
+        session.run { events3.add(it) }
+        assertTrue(events3.last() is HotReloadEvent.RuntimeError)
+    }
+
+    @Test
+    fun `content pairing avoids cascading redefinitions when Compose lambdas shift including duplicates`() {
+        val root = File(tempDir, "lambda-shift").apply { mkdirs() }
+        val appDir = File(root, "app").apply { mkdirs() }
+        val clsDir = File(appDir, "build/tmp/kotlin-classes/debug/com/example").apply { mkdirs() }
+        val srcFile = File(appDir, "src/main/kotlin/com/example/ListScreen.kt").apply {
+            parentFile.mkdirs()
+            writeText("fun ListScreen() = 1")
+        }
+        val appMod = GradleModule(":app", appDir, ModuleType.ANDROID_APP)
+
+        // Initial baseline: two identical Divider lambdas (lambda-1$1, lambda-2$1) + Footer (lambda-3$1)
+        val l1File = File(clsDir, "ComposableSingletons\$ListScreenKt\$lambda-1\$1.class").apply {
+            writeBytes(
+                buildComposableClassNamed("com/example/ComposableSingletons\$ListScreenKt\$lambda-1\$1", 101, "Divider")
+            )
+        }
+        val l2File = File(clsDir, "ComposableSingletons\$ListScreenKt\$lambda-2\$1.class").apply {
+            writeBytes(
+                buildComposableClassNamed("com/example/ComposableSingletons\$ListScreenKt\$lambda-2\$1", 102, "Divider")
+            )
+        }
+        val l3File = File(clsDir, "ComposableSingletons\$ListScreenKt\$lambda-3\$1.class").apply {
+            writeBytes(
+                buildComposableClassNamed("com/example/ComposableSingletons\$ListScreenKt\$lambda-3\$1", 103, "Footer")
+            )
+        }
+        val l4File = File(clsDir, "ComposableSingletons\$ListScreenKt\$lambda-4\$1.class")
+
+        var pass = 0
+        val runner = object : CommandRunner {
+            override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
+                if (command.first() == "/mock/d8") {
+                    val outDir = File(command[command.indexOf("--output") + 1]).apply { mkdirs() }
+                    for (arg in command.filter { it.endsWith(".class") }) {
+                        val fileName = File(arg).name.removeSuffix(".class").replace(Regex("^\\d+_"), "")
+                        File(outDir, "com/example/$fileName.dex").apply {
+                            parentFile.mkdirs()
+                            writeBytes(byteArrayOf(0x64, 0x65, 0x78))
+                        }
+                    }
+                    return Result.success("")
+                }
+                pass++
+                val bump = pass * 5_000L
+                when (pass) {
+                    1 -> {
+                        // Edit 1: Insert "NEW_TOP" at index 1 -> shifts old 1,2,3 to 2,3,4!
+                        l1File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-1\$1",
+                                201,
+                                "NEW_TOP"
+                            )
+                        )
+                        l2File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-2\$1",
+                                202,
+                                "Divider"
+                            )
+                        )
+                        l3File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-3\$1",
+                                203,
+                                "Divider"
+                            )
+                        )
+                        l4File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-4\$1",
+                                204,
+                                "Footer"
+                            )
+                        )
+                        listOf(l1File, l2File, l3File, l4File).forEach { it.setLastModified(it.lastModified() + bump) }
+                    }
+                    2 -> {
+                        // Edit 2: Change literal inside bottom lambda (lambda-4$1 -> paired to running lambda-3$1!)
+                        l4File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-4\$1",
+                                204,
+                                "Footer_V2"
+                            )
+                        )
+                        l4File.setLastModified(l4File.lastModified() + bump)
+                    }
+                    3 -> {
+                        // Edit 3: Remove "NEW_TOP" -> shifts 2,3,4 back to 1,2,3 (identical to running 1,2,3!)
+                        l4File.delete()
+                        l1File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-1\$1",
+                                301,
+                                "Divider"
+                            )
+                        )
+                        l2File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-2\$1",
+                                302,
+                                "Divider"
+                            )
+                        )
+                        l3File.writeBytes(
+                            buildComposableClassNamed(
+                                "com/example/ComposableSingletons\$ListScreenKt\$lambda-3\$1",
+                                303,
+                                "Footer_V2"
+                            )
+                        )
+                        listOf(l1File, l2File, l3File).forEach { it.setLastModified(it.lastModified() + bump) }
+                    }
+                }
+                return Result.success("BUILD SUCCESSFUL")
+            }
+        }
+
+        val logFile = File(tempDir, "pairing.log")
+        val compiler = IncrementalDexCompiler(
+            projectRoot = root,
+            variant = "debug",
+            commandRunner = runner,
+            d8PathProvider = { "/mock/d8" },
+            verboseLogger = HotReloadVerboseLogger(verboseToStderr = false, logFile = logFile)
+        )
+        compiler.snapshotModuleClasses(listOf(appMod))
+
+        // Pass 1: ONLY the 1 brand-new lambda (lambda-1$1$hr1) should be emitted!
+        val res1 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st1"))
+        assertTrue(res1 is CompilationOutcome.Success)
+        val classes1 = (res1 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertEquals(listOf("com.example.ComposableSingletons\$ListScreenKt\$lambda-1\$1\$hr1"), classes1)
+        val logText = logFile.readText()
+        assertTrue(
+            logText.contains(
+                "paired by content: ComposableSingletons\$ListScreenKt\$lambda-2\$1 -> " +
+                    "ComposableSingletons\$ListScreenKt\$lambda-1\$1"
+            )
+        )
+        assertTrue(
+            logText.contains(
+                "paired by content: ComposableSingletons\$ListScreenKt\$lambda-3\$1 -> " +
+                    "ComposableSingletons\$ListScreenKt\$lambda-2\$1"
+            )
+        )
+        assertTrue(
+            logText.contains(
+                "paired by content: ComposableSingletons\$ListScreenKt\$lambda-4\$1 -> " +
+                    "ComposableSingletons\$ListScreenKt\$lambda-3\$1"
+            )
+        )
+
+        // Pass 2: Editing bottom lambda (disk lambda-4$1) MUST redefine running lambda-3$1 in place!
+        val res2 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st2"))
+        assertTrue(res2 is CompilationOutcome.Success)
+        val classes2 = (res2 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertEquals(listOf("com.example.ComposableSingletons\$ListScreenKt\$lambda-3\$1"), classes2)
+
+        // Pass 3: Removing NEW_TOP shifts 1,2,3 back to identity -> 0 lambdas sent!
+        val res3 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st3"))
+        assertTrue(res3 is CompilationOutcome.Success)
+        assertTrue((res3 as CompilationOutcome.Success).classPayloads.isEmpty())
     }
 
     private fun buildSynthClassDex(
@@ -273,7 +538,10 @@ class HotReloadPrecisionTest {
         return store.data.copyOf(store.size)
     }
 
-    private fun buildComposableClass(groupKey: Int, literalTag: String): ByteArray {
+    private fun buildComposableClass(groupKey: Int, literalTag: String): ByteArray =
+        buildComposableClassNamed("com/example/GreetingKt", groupKey, literalTag)
+
+    private fun buildComposableClassNamed(internalName: String, groupKey: Int, literalTag: String): ByteArray {
         val out = ByteArrayOutputStream()
         fun u2(v: Int) {
             out.write((v ushr 8) and 0xFF)
@@ -286,7 +554,7 @@ class HotReloadPrecisionTest {
             out.write(v and 0xFF)
         }
         val utf8s = listOf(
-            "com/example/GreetingKt", // 1
+            internalName, // 1
             "java/lang/Object", // 2
             "androidx/compose/runtime/Composer", // 3
             "Code", // 4

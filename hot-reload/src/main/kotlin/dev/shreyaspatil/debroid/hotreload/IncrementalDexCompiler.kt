@@ -1295,22 +1295,183 @@ class IncrementalDexCompiler(
             }
         }
 
+        @Suppress("CyclomaticComplexMethod")
         fun detectAndRegisterAnonymousClassRenames() {
-            val orderedCandidates = modifiedRawBytesByClass.entries.sortedBy { it.key.length }
-            for ((diskClassName, fileAndBytes) in orderedCandidates) {
-                val rawBytes = fileAndBytes.second
-                if (!ClassBytecodeAnalyzer.isRenamableSyntheticOrAnonymousClass(rawBytes)) continue
-                val diskInternalName = diskClassName.replace('.', '/')
-                val mappedInternalName = ClassBytecodeAnalyzer.remapSingleInternalClassName(
-                    diskInternalName,
-                    activeRenames
+            val renamableModified = modifiedRawBytesByClass.entries
+                .filter { (_, fileAndBytes) ->
+                    ClassBytecodeAnalyzer.isRenamableSyntheticOrAnonymousClass(fileAndBytes.second)
+                }
+            if (renamableModified.isEmpty()) return
+
+            val previousActiveRenames = activeRenames.toMap()
+            val byOwner = renamableModified.groupBy { (diskClassName, _) ->
+                ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(diskClassName.replace('.', '/'))
+            }
+            val orderedOwners = byOwner.keys.sortedWith(
+                compareBy<String>({ if (it.contains("ComposableSingletons\$")) 0 else 1 }, { it })
+            )
+
+            for (ownerInternal in orderedOwners) {
+                val diskItems = byOwner[ownerInternal].orEmpty()
+                    .sortedWith { a, b -> ClassBytecodeAnalyzer.compareNaturalClassNames(a.key, b.key) }
+
+                // Drop stale rename rules for disk classes of this owner that no longer exist in the new compile
+                val existingDiskInternalsForOwner = candidateClasses.keys
+                    .map { it.replace('.', '/') }
+                    .filter { ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(it) == ownerInternal }
+                    .toSet()
+                val staleKeys = activeRenames.keys.filter { diskInt ->
+                    ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(diskInt) == ownerInternal &&
+                        diskInt !in existingDiskInternalsForOwner
+                }
+                staleKeys.forEach { activeRenames.remove(it) }
+
+                // Reserve running targets still held by unmodified disk classes of this owner
+                val claimedRunning = HashSet<String>()
+                for (diskClass in candidateClasses.keys) {
+                    if (diskClass in modifiedRawBytesByClass) continue
+                    val diskInt = diskClass.replace('.', '/')
+                    if (ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(diskInt) != ownerInternal) continue
+                    val targetInt = previousActiveRenames[diskInt] ?: diskInt
+                    claimedRunning.add(targetInt)
+                }
+
+                // Collect available running classes for this owner in natural order
+                data class RunningCandidate(
+                    val internalName: String,
+                    val bytes: ByteArray,
+                    val contentKey: String?
                 )
-                val prevLoadedBytes = previousBytesMap[mappedInternalName.replace('/', '.')] ?: continue
-                val provisionalBytes = ClassBytecodeAnalyzer.remapInternalClassNames(rawBytes, activeRenames)
-                if (ClassBytecodeAnalyzer.hasClassHierarchyChange(prevLoadedBytes, provisionalBytes)) {
-                    val renamedInternal = "${diskInternalName}\$hr${++classRenameCounter}"
-                    activeRenames[diskInternalName] = renamedInternal
-                    newlyRenamedClasses[diskInternalName] = renamedInternal
+                val runningPool = previousBytesMap.entries
+                    .mapNotNull { (runClassName, runBytes) ->
+                        val runInt = runClassName.replace('.', '/')
+                        if (!ClassBytecodeAnalyzer.isRenamableClassName(runInt)) return@mapNotNull null
+                        if (ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(runInt) != ownerInternal) {
+                            return@mapNotNull null
+                        }
+                        if (runInt in claimedRunning) return@mapNotNull null
+                        RunningCandidate(
+                            internalName = runInt,
+                            bytes = runBytes,
+                            contentKey = ClassBytecodeAnalyzer.computeRenamableClassContentKey(runBytes, ownerInternal)
+                        )
+                    }
+                    .sortedWith { a, b ->
+                        ClassBytecodeAnalyzer.compareNaturalClassNames(a.internalName, b.internalName)
+                    }
+
+                // Pass 1: Pair renumbered lambdas & anonymous classes by normalized content (1-to-1 in file order).
+                // When duplicate lambdas share a contentKey, pair strictly in natural file order so shifting
+                // doesn't swap two identical lambdas (e.g., two `item { Divider() }`).
+                val unmatched = mutableListOf<Map.Entry<String, Pair<File, ByteArray>>>()
+                val diskWithKeys = diskItems.map { entry ->
+                    val diskInternal = entry.key.replace('.', '/')
+                    val diskKey = ClassBytecodeAnalyzer.computeRenamableClassContentKey(
+                        entry.value.second,
+                        ownerInternal
+                    )
+                    Triple(entry, diskInternal, diskKey)
+                }
+                val runningByKey = runningPool
+                    .filter { it.contentKey != null }
+                    .groupBy { it.contentKey!! }
+                val diskByKey = diskWithKeys
+                    .filter { it.third != null }
+                    .groupBy { it.third!! }
+                val matchedTargetByDiskInternal = HashMap<String, String>()
+
+                for ((contentKey, diskGroup) in diskByKey) {
+                    val runGroup = runningByKey[contentKey].orEmpty()
+                    if (runGroup.isEmpty()) continue
+                    val runByInternal = runGroup.associateBy { it.internalName }
+                    val allStayAtPrevious = diskGroup.all { (_, dInt, _) ->
+                        val prevTarget = previousActiveRenames[dInt] ?: dInt
+                        prevTarget in runByInternal
+                    }
+                    if (allStayAtPrevious && diskGroup.size == runGroup.size) {
+                        for ((_, dInt, _) in diskGroup) {
+                            val prevTarget = previousActiveRenames[dInt] ?: dInt
+                            if (claimedRunning.add(prevTarget)) {
+                                matchedTargetByDiskInternal[dInt] = prevTarget
+                            }
+                        }
+                    } else {
+                        val availRuns = runGroup.filter { it.internalName !in claimedRunning }
+                        val pairCount = minOf(diskGroup.size, availRuns.size)
+                        for (i in 0..<pairCount) {
+                            val dInt = diskGroup[i].second
+                            val rInt = availRuns[i].internalName
+                            if (claimedRunning.add(rInt)) {
+                                matchedTargetByDiskInternal[dInt] = rInt
+                            }
+                        }
+                    }
+                }
+
+                for ((entry, diskInternal, _) in diskWithKeys) {
+                    val matchedInternal = matchedTargetByDiskInternal[diskInternal]
+                    if (matchedInternal != null) {
+                        if (matchedInternal == diskInternal) {
+                            activeRenames.remove(diskInternal)
+                        } else {
+                            activeRenames[diskInternal] = matchedInternal
+                            if (previousActiveRenames[diskInternal] != matchedInternal) {
+                                newlyRenamedClasses[diskInternal] = matchedInternal
+                            }
+                            verboseLogger?.log(
+                                "paired by content: ${diskInternal.substringAfterLast('/')} -> " +
+                                    matchedInternal.substringAfterLast('/')
+                            )
+                        }
+                    } else {
+                        unmatched.add(entry)
+                    }
+                }
+
+                // Pass 2: Pair remaining unmatched classes by prior target / same name; assign $hr<n> only on
+                // claimed collisions or hierarchy changes.
+                for (entry in unmatched.sortedBy { it.key.length }) {
+                    val diskInternal = entry.key.replace('.', '/')
+                    val rawBytes = entry.value.second
+                    val preferredTarget = previousActiveRenames[diskInternal]
+                        ?: ClassBytecodeAnalyzer.remapSingleInternalClassName(diskInternal, activeRenames)
+
+                    if (preferredTarget in claimedRunning) {
+                        val renamedInternal = "${diskInternal}\$hr${++classRenameCounter}"
+                        activeRenames[diskInternal] = renamedInternal
+                        newlyRenamedClasses[diskInternal] = renamedInternal
+                        claimedRunning.add(renamedInternal)
+                        continue
+                    }
+
+                    val prevLoadedBytes = previousBytesMap[preferredTarget.replace('/', '.')]
+                    if (prevLoadedBytes == null) {
+                        claimedRunning.add(preferredTarget)
+                        if (preferredTarget != diskInternal) {
+                            activeRenames[diskInternal] = preferredTarget
+                        } else {
+                            activeRenames.remove(diskInternal)
+                        }
+                        continue
+                    }
+
+                    val provisionalBytes = ClassBytecodeAnalyzer.remapInternalClassNames(rawBytes, activeRenames)
+                    if (ClassBytecodeAnalyzer.hasClassHierarchyChange(prevLoadedBytes, provisionalBytes)) {
+                        val renamedInternal = "${diskInternal}\$hr${++classRenameCounter}"
+                        activeRenames[diskInternal] = renamedInternal
+                        newlyRenamedClasses[diskInternal] = renamedInternal
+                        claimedRunning.add(renamedInternal)
+                    } else {
+                        claimedRunning.add(preferredTarget)
+                        if (preferredTarget != diskInternal) {
+                            activeRenames[diskInternal] = preferredTarget
+                            if (previousActiveRenames[diskInternal] != preferredTarget) {
+                                newlyRenamedClasses[diskInternal] = preferredTarget
+                            }
+                        } else {
+                            activeRenames.remove(diskInternal)
+                        }
+                    }
                 }
             }
         }

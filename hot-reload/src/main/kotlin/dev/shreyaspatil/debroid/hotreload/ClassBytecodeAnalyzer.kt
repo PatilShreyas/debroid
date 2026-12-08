@@ -2,6 +2,7 @@ package dev.shreyaspatil.debroid.hotreload
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 
@@ -84,8 +85,12 @@ internal object ClassBytecodeAnalyzer {
     private const val STATE_DESC_PREFIX = "(Landroidx/compose/runtime/State;)"
     private const val FLOW_PKG_MARKER = "Lkotlinx/coroutines/flow/"
     private const val MH_REF_INVOKE_STATIC = 6
-    private val anonymousClassSuffixRegex = Regex("""\$\d+""")
-    private val renamableInnerClassRegex = Regex("""(?:\$\d+(?:\$|$)|\$\${'$'}inlined\$)""")
+    private val anonymousClassSuffixRegex = Regex("\\\$\\d+")
+    private val renamableInnerClassRegex = Regex(
+        "(?:\\\$lambda[-\\$]\\d+(?:\\\$|$)|\\\$\\d+(?:\\\$|$)|\\\$\\\$inlined\\\$)"
+    )
+    private val renamableOwnerSplitRegex = Regex("(?:\\\$lambda[-\\$]\\d|\\\$\\d|\\\$\\\$inlined\\\$)")
+    private val naturalSegmentRegex = Regex("""\d+|\D+""")
     private val hiltAnnotations = setOf(
         "Ldagger/hilt/android/AndroidEntryPoint;",
         "Ldagger/hilt/android/HiltAndroidApp;"
@@ -665,6 +670,128 @@ internal object ClassBytecodeAnalyzer {
         }
         return renamableInnerClassRegex.containsMatchIn(simpleName) ||
             (parsed.accessFlags and ACC_SYNTHETIC) != 0
+    }
+
+    fun isRenamableClassName(internalOrBinaryName: String): Boolean {
+        val simpleName = internalOrBinaryName.substringAfterLast('/').substringAfterLast('.')
+        if ('$' !in simpleName) return false
+        if (simpleName.endsWith("\$DefaultImpls") ||
+            simpleName.endsWith("\$Companion") ||
+            simpleName.endsWith("\$Creator") ||
+            simpleName.endsWith("\$\$serializer")
+        ) {
+            return false
+        }
+        return renamableInnerClassRegex.containsMatchIn(simpleName)
+    }
+
+    fun extractRenamableOwnerInternalName(internalName: String): String {
+        val clean = stripHrRenameSuffix(internalName)
+        val match = renamableOwnerSplitRegex.find(clean)
+        if (match != null && match.range.first > 0) {
+            return clean.substring(0, match.range.first)
+        }
+        val lastDollar = clean.lastIndexOf('$')
+        return if (lastDollar > 0) clean.substring(0, lastDollar) else clean
+    }
+
+    fun compareNaturalClassNames(a: String, b: String): Int {
+        val partsA = naturalSegmentRegex.findAll(a).map { it.value }.toList()
+        val partsB = naturalSegmentRegex.findAll(b).map { it.value }.toList()
+        val minLen = minOf(partsA.size, partsB.size)
+        for (i in 0..<minLen) {
+            val sa = partsA[i]
+            val sb = partsB[i]
+            if (sa == sb) continue
+            val numA = sa.toLongOrNull()
+            val numB = sb.toLongOrNull()
+            return if (numA != null && numB != null) {
+                numA.compareTo(numB)
+            } else {
+                sa.compareTo(sb)
+            }
+        }
+        return partsA.size.compareTo(partsB.size)
+    }
+
+    fun computeRenamableClassContentKey(
+        classBytes: ByteArray,
+        ownerInternalName: String
+    ): String? {
+        val cls = runCatching { parseDetailedClass(classBytes) }.getOrNull() ?: return null
+        val selfInternal = cls.thisInternalName
+        val normalizeRef: (String) -> String = { raw ->
+            normalizeSiblingReference(raw, selfInternal, ownerInternalName)
+        }
+
+        val sb = StringBuilder()
+        sb.append("ACC=").append(cls.accessFlags)
+            .append("|SUP=").append(normalizeRef(cls.superInternalName))
+            .append("|IF=").append(cls.interfaces.sorted().joinToString(",") { normalizeRef(it) })
+            .append("|ANN=").append(cls.visibleAnnotationsSig)
+
+        val fieldSigs = cls.fields
+            .map { f ->
+                "${f.accessFlags}:${f.name}:${normalizeRef(f.descriptor)}:${f.constantValue.orEmpty()}"
+            }
+            .sorted()
+        sb.append("|FLDS=").append(fieldSigs.joinToString(";"))
+
+        val methodSigs = cls.methods
+            .map { m ->
+                val normDesc = normalizeRef(m.descriptor)
+                val body = normalizeMethodInstructions(
+                    cls = cls,
+                    method = m,
+                    expandIndy = true,
+                    normalizeGroupKeys = true,
+                    stripHrRenames = true,
+                    siblingRefNormalizer = normalizeRef
+                )
+                "${m.accessFlags}:${m.name}:$normDesc:${m.exceptionTableSig}|$body"
+            }
+            .sorted()
+        sb.append("|MTDS=").append(methodSigs.joinToString("||"))
+
+        return MessageDigest.getInstance("SHA-256")
+            .digest(sb.toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.US, it) }
+    }
+
+    private fun normalizeSiblingReference(
+        raw: String,
+        selfInternal: String,
+        ownerInternalName: String
+    ): String {
+        val clean = stripHrRenameSuffix(raw)
+        val cleanSelf = stripHrRenameSuffix(selfInternal)
+        if (clean == cleanSelf) return "SELF"
+        if (clean == "L$cleanSelf;") return "LSELF;"
+        val ownerPrefix = "$ownerInternalName$"
+        if (clean.startsWith(ownerPrefix) && renamableInnerClassRegex.containsMatchIn(clean)) {
+            return "SIBLING_RENAMABLE"
+        }
+        if (clean.startsWith("L$ownerPrefix") && clean.endsWith(";") &&
+            renamableInnerClassRegex.containsMatchIn(clean)
+        ) {
+            return "LSIBLING_RENAMABLE;"
+        }
+        if (!clean.contains(cleanSelf) && !clean.contains(ownerPrefix)) {
+            return clean
+        }
+        var out = clean.replace("L$cleanSelf;", "LSELF;").replace(cleanSelf, "SELF")
+        if (out.contains(ownerPrefix)) {
+            val escapedOwner = Regex.escape(ownerPrefix)
+            val siblingInDesc = Regex("""L$escapedOwner[^;]+;""")
+            out = siblingInDesc.replace(out) { match ->
+                if (renamableInnerClassRegex.containsMatchIn(match.value)) {
+                    "LSIBLING_RENAMABLE;"
+                } else {
+                    match.value
+                }
+            }
+        }
+        return out
     }
 
     fun hasClassHierarchyChange(previousBytes: ByteArray, currentBytes: ByteArray): Boolean {
@@ -1453,6 +1580,7 @@ internal object ClassBytecodeAnalyzer {
         val resetKeys = LinkedHashSet<Int>()
         var resetAll = false
 
+        val isSingletonsClass = curr.thisInternalName.contains("ComposableSingletons\$")
         for (currMethod in currComposableMethods) {
             val prevMethod = prevByKey[currMethod.name to currMethod.descriptor]
                 ?: prevByName[currMethod.name]?.singleOrNull()
@@ -1469,7 +1597,7 @@ internal object ClassBytecodeAnalyzer {
                 val prevKey = extractMethodRestartGroupKey(prev, prevMethod) ?: prevLambdaKeys[prevMethod.name]
                 if (currKey != null) resetKeys.add(currKey)
                 if (prevKey != null) resetKeys.add(prevKey)
-                if (currKey == null && prevKey == null) {
+                if (currKey == null && prevKey == null && !isSingletonsClass) {
                     resetAll = true
                 }
             }
@@ -2192,7 +2320,8 @@ internal object ClassBytecodeAnalyzer {
         method: ParsedMethod,
         expandIndy: Boolean = false,
         normalizeGroupKeys: Boolean = false,
-        stripHrRenames: Boolean = false
+        stripHrRenames: Boolean = false,
+        siblingRefNormalizer: ((String) -> String)? = null
     ): String {
         val code = method.codeBytes ?: return ""
         val insns = walkBytecode(cls, code)
@@ -2217,7 +2346,8 @@ internal object ClassBytecodeAnalyzer {
                         expandIndy = expandIndy,
                         callerKey = callerKey,
                         normalizeGroupKeys = normalizeGroupKeys,
-                        stripHrRenames = stripHrRenames
+                        stripHrRenames = stripHrRenames,
+                        siblingRefNormalizer = siblingRefNormalizer
                     )
                 }
         }
@@ -2270,23 +2400,28 @@ internal object ClassBytecodeAnalyzer {
         expandIndy: Boolean = true,
         callerKey: Pair<String, String>? = null,
         normalizeGroupKeys: Boolean = false,
-        stripHrRenames: Boolean = false
+        stripHrRenames: Boolean = false,
+        siblingRefNormalizer: ((String) -> String)? = null
     ): String {
         if (insn.intConstant != null) {
             return "INT:${insn.intConstant}"
+        }
+        fun norm(raw: String): String {
+            val s = if (stripHrRenames) stripHrRenameSuffix(raw) else raw
+            return siblingRefNormalizer?.invoke(s) ?: s
         }
         return when (insn.opcode) {
             0x12, 0x13, 0x14 -> { // ldc, ldc_w, ldc2_w
                 val constVal = cls.constValByCp[insn.operand]
                     ?: cls.resolveClassName(insn.operand).takeIf { it.isNotEmpty() }
                     ?: insn.operand.toString()
-                "LDC:${if (stripHrRenames) stripHrRenameSuffix(constVal) else constVal}"
+                "LDC:${norm(constVal)}"
             }
             in 0xB2..0xB9 -> { // getstatic..invokeinterface
                 val ref = cls.resolveMemberRef(insn.operand)
                 if (ref != null) {
-                    val owner = if (stripHrRenames) stripHrRenameSuffix(ref.first) else ref.first
-                    val desc = if (stripHrRenames) stripHrRenameSuffix(ref.third) else ref.third
+                    val owner = norm(ref.first)
+                    val desc = norm(ref.third)
                     val base = "REF_${insn.opcode}:$owner.${ref.second}:$desc"
                     val isSelfCall = callerKey != null &&
                         ref.second == callerKey.first &&
@@ -2301,7 +2436,8 @@ internal object ClassBytecodeAnalyzer {
                                 method = targetMethod,
                                 expandIndy = false,
                                 normalizeGroupKeys = normalizeGroupKeys,
-                                stripHrRenames = stripHrRenames
+                                stripHrRenames = stripHrRenames,
+                                siblingRefNormalizer = siblingRefNormalizer
                             )
                             "$base[$nested]"
                         } else {
@@ -2319,7 +2455,7 @@ internal object ClassBytecodeAnalyzer {
                 val nat = indy?.let { cls.nameAndTypeByCp[it.second] }
                 val name = nat?.let { cls.utf8Pool[it.first] }.orEmpty()
                 val rawDesc = nat?.let { cls.utf8Pool[it.second] }.orEmpty()
-                val desc = if (stripHrRenames) stripHrRenameSuffix(rawDesc) else rawDesc
+                val desc = norm(rawDesc)
                 val target = indy?.let { cls.bootstrapTargets[it.first] }
                 val targetSig = if (expandIndy && target != null) {
                     methodsByKey[target]?.let {
@@ -2328,23 +2464,22 @@ internal object ClassBytecodeAnalyzer {
                             method = it,
                             expandIndy = false,
                             normalizeGroupKeys = normalizeGroupKeys,
-                            stripHrRenames = stripHrRenames
+                            stripHrRenames = stripHrRenames,
+                            siblingRefNormalizer = siblingRefNormalizer
                         )
                     }.orEmpty()
                 } else {
                     target?.toString().orEmpty()
                 }
                 val rawBsmArgs = indy?.let { cls.bootstrapArgsSummary[it.first] }.orEmpty()
-                val bsmArgs = if (stripHrRenames) stripHrRenameSuffix(rawBsmArgs) else rawBsmArgs
+                val bsmArgs = norm(rawBsmArgs)
                 "INDY:$name:$desc[$targetSig|$bsmArgs]"
             }
             0xBB, 0xBD, 0xC0, 0xC1 -> { // new, anewarray, checkcast, instanceof
-                val rawType = cls.resolveClassName(insn.operand)
-                "TYPE_${insn.opcode}:${if (stripHrRenames) stripHrRenameSuffix(rawType) else rawType}"
+                "TYPE_${insn.opcode}:${norm(cls.resolveClassName(insn.operand))}"
             }
             0xC5 -> { // multianewarray
-                val rawType = cls.resolveClassName(insn.operand and U16_MASK)
-                val cleanType = if (stripHrRenames) stripHrRenameSuffix(rawType) else rawType
+                val cleanType = norm(cls.resolveClassName(insn.operand and U16_MASK))
                 "TYPE_197:$cleanType:${insn.operand ushr 16}"
             }
             else -> "OP_${insn.opcode}:${insn.operand}"

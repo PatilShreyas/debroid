@@ -1317,7 +1317,8 @@ std::string await_compose_recomposition_error(
     jlong initial_change_count
 ) {
     bool saw_pending = false;
-    for (int attempt = 0; attempt < 10; attempt++) {
+    bool saw_change = false;
+    for (int attempt = 0; attempt < 16; attempt++) {
         usleep(15000); // 15ms per tick (~1 Choreographer frame)
         std::string err = extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
         if (!err.empty()) {
@@ -1328,7 +1329,13 @@ std::string await_compose_recomposition_error(
         if (has_pending) {
             saw_pending = true;
         }
-        if (current_change_count > initial_change_count || (saw_pending && !has_pending) || (attempt >= 2 && !has_pending)) {
+        if (current_change_count > initial_change_count) {
+            // Allow one extra frame tick after changeCount advances so SubcomposeLayout (LazyColumn) measure finishes.
+            if (saw_change && !has_pending) {
+                return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
+            }
+            saw_change = true;
+        } else if ((saw_pending && !has_pending) || (attempt >= 5 && !has_pending)) {
             return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
         }
     }
@@ -1403,6 +1410,9 @@ bool trigger_compose_hot_reload(
     query_recomposer_work_state(env, class_loader, load_class_mid, &initial_change_count);
     if (out_initial_change_count) *out_initial_change_count = initial_change_count;
 
+    bool had_prior_compose_error =
+        !extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes).empty();
+
     jclass hot_reloader_kt = load_app_class(env, class_loader, load_class_mid, "androidx.compose.runtime.HotReloaderKt");
     if (hot_reloader_kt) {
         jmethodID clear_err_mid = env->GetStaticMethodID(hot_reloader_kt, "clearCompositionErrors", "()V");
@@ -1411,13 +1421,61 @@ bool trigger_compose_hot_reload(
             env->CallStaticVoidMethod(hot_reloader_kt, clear_err_mid);
             if (env->ExceptionCheck()) env->ExceptionClear();
         }
-        jmethodID inv_key_mid = env->GetStaticMethodID(hot_reloader_kt, "invalidateGroupsWithKey", "(I)V");
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        if (inv_key_mid) {
-            // Switch Recomposer into hot-reload mode (_hotReloadEnabled = true) before invalidating scopes
-            // so any recomposition error on the main thread is captured in Recomposer.errorState.
-            env->CallStaticVoidMethod(hot_reloader_kt, inv_key_mid, static_cast<jint>(-3));
+    }
+
+    // Enable Recomposer hot-reload error-capture mode once without triggering a spurious
+    // double invalidation pass on unrelated compositions (such as OutlinedTextField / CoreTextField).
+    static bool s_hot_reload_mode_enabled = false;
+    if (!s_hot_reload_mode_enabled) {
+        jclass rec_cls_init = load_app_class(env, class_loader, load_class_mid, "androidx.compose.runtime.Recomposer");
+        bool enabled_via_companion = false;
+        if (rec_cls_init) {
+            jfieldID comp_fid = env->GetStaticFieldID(
+                rec_cls_init, "Companion", "Landroidx/compose/runtime/Recomposer$Companion;"
+            );
             if (env->ExceptionCheck()) env->ExceptionClear();
+            jobject comp_obj = comp_fid ? env->GetStaticObjectField(rec_cls_init, comp_fid) : nullptr;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); comp_obj = nullptr; }
+            if (comp_obj) {
+                jclass c_cls = env->GetObjectClass(comp_obj);
+                jmethodID set_hr_mid = c_cls
+                    ? env->GetMethodID(c_cls, "setHotReloadEnabled$runtime", "(Z)V")
+                    : nullptr;
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                if (!set_hr_mid && c_cls) {
+                    set_hr_mid = env->GetMethodID(c_cls, "setHotReloadEnabled$runtime_release", "(Z)V");
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+                if (!set_hr_mid && c_cls) {
+                    set_hr_mid = env->GetMethodID(c_cls, "setHotReloadEnabled", "(Z)V");
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+                if (set_hr_mid) {
+                    env->CallVoidMethod(comp_obj, set_hr_mid, JNI_TRUE);
+                    if (!env->ExceptionCheck()) {
+                        enabled_via_companion = true;
+                        s_hot_reload_mode_enabled = true;
+                        LOGI("Enabled Recomposer hot-reload mode via Companion.setHotReloadEnabled(true)");
+                    } else {
+                        env->ExceptionClear();
+                    }
+                }
+                if (c_cls) env->DeleteLocalRef(c_cls);
+                env->DeleteLocalRef(comp_obj);
+            }
+            env->DeleteLocalRef(rec_cls_init);
+        }
+        if (!enabled_via_companion && hot_reloader_kt) {
+            jmethodID inv_key_mid = env->GetStaticMethodID(hot_reloader_kt, "invalidateGroupsWithKey", "(I)V");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (inv_key_mid) {
+                env->CallStaticVoidMethod(hot_reloader_kt, inv_key_mid, static_cast<jint>(-3));
+                if (!env->ExceptionCheck()) {
+                    s_hot_reload_mode_enabled = true;
+                } else {
+                    env->ExceptionClear();
+                }
+            }
         }
     }
 
@@ -1537,7 +1595,7 @@ bool trigger_compose_hot_reload(
                                 bool comp_matched = false;
                                 int comp_state_resets = 0;
 
-                                int cleared_slots = clear_stale_lambda_slots(
+                                int cleared_slots = had_prior_compose_error ? 0 : clear_stale_lambda_slots(
                                     env,
                                     class_loader,
                                     load_class_mid,
@@ -1558,6 +1616,9 @@ bool trigger_compose_hot_reload(
                                     &comp_matched,
                                     &comp_state_resets
                                 );
+                                if (had_prior_compose_error) {
+                                    comp_matched = true;
+                                }
                                 if (cleared_slots > 0) {
                                     LOGI("Cleared %d stale cached slot(s) in CompositionImpl", cleared_slots);
                                 }
@@ -1565,9 +1626,14 @@ bool trigger_compose_hot_reload(
                                     any_comp_matched = true;
                                     state_reset_count += comp_state_resets;
                                     if (out_matched_any_scope) *out_matched_any_scope = true;
-                                    bool single_triggered = false;
-                                    invalidate_single_composition(env, comp, comp_cls, &single_triggered);
-                                    if (single_triggered) {
+                                    if (!had_prior_compose_error) {
+                                        bool single_triggered = false;
+                                        invalidate_single_composition(env, comp, comp_cls, &single_triggered);
+                                        if (single_triggered) {
+                                            triggered = true;
+                                            recomposed_count++;
+                                        }
+                                    } else {
                                         triggered = true;
                                         recomposed_count++;
                                     }
@@ -1598,7 +1664,6 @@ bool trigger_compose_hot_reload(
                             }
                             env->DeleteLocalRef(comps_list);
                         }
-                        env->DeleteLocalRef(recomposer_obj);
                     }
                     if (info_cls) {
                         jmethodID retry_mid = env->GetMethodID(info_cls, "retryFailedCompositions", "()V");
@@ -1606,9 +1671,48 @@ bool trigger_compose_hot_reload(
                         if (retry_mid) {
                             env->CallVoidMethod(info_obj, retry_mid);
                             if (env->ExceptionCheck()) env->ExceptionClear();
+                            if (had_prior_compose_error) {
+                                std::string retry_err = extract_compose_recomposer_error(
+                                    env, class_loader, load_class_mid, redefined_prefixes
+                                );
+                                if (retry_err.find("no recompose scope found") != std::string::npos) {
+                                    if (hot_reloader_kt) {
+                                        jmethodID clear_mid = env->GetStaticMethodID(
+                                            hot_reloader_kt, "clearCompositionErrors", "()V"
+                                        );
+                                        if (env->ExceptionCheck()) env->ExceptionClear();
+                                        if (clear_mid) {
+                                            env->CallStaticVoidMethod(hot_reloader_kt, clear_mid);
+                                            if (env->ExceptionCheck()) env->ExceptionClear();
+                                        }
+                                    }
+                                    if (recomposer_obj && known_comps_mid) {
+                                        jobject retry_comps = env->CallStaticObjectMethod(
+                                            recomposer_cls, known_comps_mid, recomposer_obj
+                                        );
+                                        if (env->ExceptionCheck()) {
+                                            env->ExceptionClear();
+                                            retry_comps = nullptr;
+                                        }
+                                        if (retry_comps && size_mid && get_mid) {
+                                            jint rcount = env->CallIntMethod(retry_comps, size_mid);
+                                            for (jint ri = 0; ri < rcount; ri++) {
+                                                jobject rcomp = env->CallObjectMethod(retry_comps, get_mid, ri);
+                                                if (!rcomp) continue;
+                                                jclass rcomp_cls = env->GetObjectClass(rcomp);
+                                                invalidate_single_composition(env, rcomp, rcomp_cls, &triggered);
+                                                env->DeleteLocalRef(rcomp_cls);
+                                                env->DeleteLocalRef(rcomp);
+                                            }
+                                            env->DeleteLocalRef(retry_comps);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         env->DeleteLocalRef(info_cls);
                     }
+                    if (recomposer_obj) env->DeleteLocalRef(recomposer_obj);
                     env->DeleteLocalRef(info_obj);
                 }
                 if (iter) env->DeleteLocalRef(iter);
@@ -1623,7 +1727,10 @@ bool trigger_compose_hot_reload(
         env->DeleteLocalRef(recomposer_cls);
     }
 
-    if (hot_reloader_kt) {
+    // Only fall back to HotReloaderKt.invalidateGroupsWithKey(-3) if direct CompositionImpl
+    // invalidation above could not run (avoids double-invalidating / corrupting CoreTextField scopes
+    // during retryFailedCompositions() on Compose 1.10+).
+    if (!triggered && hot_reloader_kt) {
         jmethodID inv_key_mid = env->GetStaticMethodID(hot_reloader_kt, "invalidateGroupsWithKey", "(I)V");
         if (env->ExceptionCheck()) env->ExceptionClear();
         if (inv_key_mid) {
@@ -1635,6 +1742,8 @@ bool trigger_compose_hot_reload(
                 env->ExceptionClear();
             }
         }
+    }
+    if (hot_reloader_kt) {
         env->DeleteLocalRef(hot_reloader_kt);
     }
 
@@ -2526,11 +2635,13 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
             has_composable_singleton_edit = true;
             std::string outer_prefix = item.binary_name.substr(0, cs_pos) +
                                        item.binary_name.substr(cs_pos + strlen("ComposableSingletons$"));
-            if (!contains_str(redefined_prefixes, outer_prefix)) {
-                redefined_prefixes.push_back(outer_prefix);
-            }
-            if (!contains_str(invalidate_all_scope_classes, outer_prefix)) {
-                invalidate_all_scope_classes.push_back(outer_prefix);
+            if (changed_scope_keys.empty() && reset_scope_keys.empty()) {
+                if (!contains_str(redefined_prefixes, outer_prefix)) {
+                    redefined_prefixes.push_back(outer_prefix);
+                }
+                if (!contains_str(invalidate_all_scope_classes, outer_prefix)) {
+                    invalidate_all_scope_classes.push_back(outer_prefix);
+                }
             }
         } else if (should_reinit) {
             size_t dollar_pos = item.binary_name.find('$');

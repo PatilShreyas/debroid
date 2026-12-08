@@ -198,22 +198,19 @@ internal object DexSyntheticRewriter {
                 }
             }
 
-            // Pass 2: Match remaining by identical shapeSignature -> redefine in place under existing name!
+            // Pass 2: Different code, same shape -> redefine ONLY under its own unclaimed D8 name!
+            // Never steal another lambda's D8 name when the code differs, because existing call sites
+            // or cached ComposableSingletons fields may still invoke that other running synthetic.
             val unmatchedAfterShape = mutableListOf<PatchSyntheticItem>()
             for (item in unmatchedAfterContent) {
                 val shapeMatch = runningList.firstOrNull { rs ->
                     rs.descriptor == item.profile.descriptor &&
                         rs.descriptor !in usedRunningDescs &&
                         rs.shapeSignature == item.profile.shapeSignature
-                } ?: runningList.firstOrNull { rs ->
-                    rs.descriptor !in usedRunningDescs && rs.shapeSignature == item.profile.shapeSignature
                 }
 
                 if (shapeMatch != null) {
                     usedRunningDescs.add(shapeMatch.descriptor)
-                    if (item.profile.descriptor != shapeMatch.descriptor) {
-                        typeRenameMap[item.profile.descriptor] = shapeMatch.descriptor
-                    }
                     redefinedSynthRaw.add(item.rawClass)
                     updatedForOwner[shapeMatch.descriptor] = item.profile.copy(
                         binaryName = shapeMatch.binaryName,

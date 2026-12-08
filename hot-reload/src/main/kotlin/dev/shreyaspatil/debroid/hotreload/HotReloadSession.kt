@@ -79,6 +79,7 @@ class HotReloadSession(
         private const val PID_CHECK_INTERVAL_MS = 1_000L
         private const val COMPOSE_ERROR_PREFIX = "Error was captured in composition"
         private val stackFrameRegex = Regex("""^at\s+([\w.$]+)\.[\w$<>]+\(([^():]+):(\d+)\)$""")
+        private val logcatTimestampRegex = Regex("""^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}$""")
 
         fun create(config: HotReloadConfig): HotReloadSession {
             val logger = HotReloadVerboseLogger.createForSession(
@@ -621,6 +622,7 @@ class HotReloadSession(
         startMs: Long,
         onEvent: (HotReloadEvent) -> Unit
     ) {
+        val reloadStartDeviceTime = captureDeviceLogcatTimestamp()
         val agentRes = if (compileOutcome.addedSyntheticsCount > 0) {
             agentInstaller.applyHotReload(
                 appId = config.appId,
@@ -660,12 +662,38 @@ class HotReloadSession(
                 )
                 val agentErr = agentRes.runtimeError
                 if (agentErr != null) {
+                    // Record matching logcat block so a subsequent clean reload never re-reports this error.
+                    seedExistingCrashBaseline(pid)
                     onEvent(HotReloadEvent.RuntimeError(agentErr, kind = RuntimeErrorKind.RECOVERED))
                     return
                 }
-                val logcatErr = checkUncaughtProcessCrash(pid, fileNames.toSet())
+                val currentPid = adbManager.findPid(config.appId).getOrNull()
+                val processStillAlive = currentPid == pid
+                val logcatErr = if (!processStillAlive) {
+                    checkUncaughtProcessCrash(
+                        pid = pid,
+                        changedFileNames = fileNames.toSet(),
+                        sinceTimestamp = reloadStartDeviceTime,
+                        includeComposeInternal = false
+                    )
+                } else if (reloadStartDeviceTime != null) {
+                    checkUncaughtProcessCrash(
+                        pid = pid,
+                        changedFileNames = fileNames.toSet(),
+                        sinceTimestamp = reloadStartDeviceTime,
+                        includeComposeInternal = true
+                    )
+                } else {
+                    // Without a device timestamp (e.g. mocked ADB), treat the agent's clean Compose answer as final
+                    // and only check for fatal AndroidRuntime crashes.
+                    checkUncaughtProcessCrash(
+                        pid = pid,
+                        changedFileNames = fileNames.toSet(),
+                        sinceTimestamp = null,
+                        includeComposeInternal = false
+                    )
+                }
                 if (logcatErr != null) {
-                    val processStillAlive = adbManager.findPid(config.appId).getOrNull() == pid
                     val kind = if (processStillAlive) RuntimeErrorKind.RECOVERED else RuntimeErrorKind.CRASHED
                     onEvent(
                         HotReloadEvent.RuntimeError(
@@ -700,7 +728,12 @@ class HotReloadSession(
                 )
             }
             is AgentExecutionResult.Error -> {
-                val crashError = checkUncaughtProcessCrash(pid, fileNames.toSet())
+                val crashError = checkUncaughtProcessCrash(
+                    pid = pid,
+                    changedFileNames = fileNames.toSet(),
+                    sinceTimestamp = reloadStartDeviceTime,
+                    includeComposeInternal = false
+                )
                 if (crashError != null) {
                     tracker.commitChanges(changes)
                     onEvent(
@@ -717,13 +750,40 @@ class HotReloadSession(
         }
     }
 
+    private fun captureDeviceLogcatTimestamp(): String? = runCatching {
+        val raw = adbManager.runShell("date '+%m-%d %H:%M:%S.000'").getOrNull()?.trim().orEmpty()
+        raw.takeIf { logcatTimestampRegex.matches(it) }
+    }.getOrNull()
+
     private fun seedExistingCrashBaseline(pid: Int) {
         lastReportedCrashBlock = extractLatestCrashBlockForPid(readCrashLogTail(), pid)
     }
 
-    private fun checkUncaughtProcessCrash(pid: Int, changedFileNames: Set<String>): String? {
-        return parseCrashLogForPid(readCrashLogTail(), pid, changedFileNames)
+    private fun checkUncaughtProcessCrash(
+        pid: Int,
+        changedFileNames: Set<String>,
+        sinceTimestamp: String? = null,
+        includeComposeInternal: Boolean = true
+    ): String? {
+        val logOutput = if (sinceTimestamp != null) {
+            readCrashLogSince(sinceTimestamp)
+        } else {
+            readCrashLogTail()
+        }
+        return parseCrashLogForPid(
+            logcatOutput = logOutput,
+            pid = pid,
+            changedFileNames = changedFileNames,
+            includeComposeInternal = includeComposeInternal,
+            skipDeduplication = sinceTimestamp != null
+        )
     }
+
+    private fun readCrashLogSince(sinceTimestamp: String): String = runCatching {
+        val rawResult: Any? = adbManager.runShell("logcat -b main,crash -d -T '$sinceTimestamp'")
+            .getOrNull()
+        rawResult as? String ?: ""
+    }.getOrDefault("")
 
     private fun readCrashLogTail(): String = runCatching {
         val rawResult: Any? = adbManager.runShell("logcat", "-b", "main,crash", "-d", "-t", CRASH_LOG_TAIL_LINES)
@@ -734,10 +794,12 @@ class HotReloadSession(
     internal fun parseCrashLogForPid(
         logcatOutput: String,
         pid: Int,
-        changedFileNames: Set<String>
+        changedFileNames: Set<String>,
+        includeComposeInternal: Boolean = true,
+        skipDeduplication: Boolean = false
     ): String? {
-        val block = extractLatestCrashBlockForPid(logcatOutput, pid) ?: return null
-        if (block == lastReportedCrashBlock) return null
+        val block = extractLatestCrashBlockForPid(logcatOutput, pid, includeComposeInternal) ?: return null
+        if (!skipDeduplication && block == lastReportedCrashBlock) return null
         lastReportedCrashBlock = block
 
         val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -762,10 +824,16 @@ class HotReloadSession(
         }
     }
 
-    private fun extractLatestCrashBlockForPid(logcatOutput: String, pid: Int): String? {
+    private fun extractLatestCrashBlockForPid(
+        logcatOutput: String,
+        pid: Int,
+        includeComposeInternal: Boolean = true
+    ): String? {
         if (logcatOutput.isBlank()) return null
-        return extractLatestComposeErrorBlockForPid(logcatOutput, pid)
-            ?: extractLatestAndroidRuntimeBlockForPid(logcatOutput, pid)
+        if (includeComposeInternal) {
+            extractLatestComposeErrorBlockForPid(logcatOutput, pid)?.let { return it }
+        }
+        return extractLatestAndroidRuntimeBlockForPid(logcatOutput, pid)
     }
 
     private fun extractLatestComposeErrorBlockForPid(logcatOutput: String, pid: Int): String? {
