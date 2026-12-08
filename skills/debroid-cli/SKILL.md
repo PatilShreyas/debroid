@@ -149,7 +149,7 @@ debroid hot-reload <app_id> [-d/--project-dir <path>] [-v/--variant <variant>] [
 ```
 > 📖 **MANDATORY REFERENCE FOR HOT RELOAD:** Before running `debroid hot-reload`, read **`~/.debroid/skills/debroid-cli/references/hot-reload.md`** (or `./references/hot-reload.md` in-repo) for universal harness startup patterns (streaming, background jobs, and plain POSIX shell), `[STATUS]` event parsing, phase-timing & log-based self-diagnosis, state preservation rules, and troubleshooting. Never inspect `.class`/`.dex`/`build/` artifacts with `javap`/`dexdump`—use `[STATUS]` lines, `~/.debroid/hotreload/verbose-*.log`, `debroid-hotreload` logcat, and on-device UI verification.
 
-After fixing `[RUNTIME_ERROR] recovered`, verify the new frame with `adb exec-out screencap -p`. If the watcher reports `code=COMPOSE_NO_FRAME`, inspect the on-device hot-reload logs and check whether the fixed UI appeared.
+Prefer the Android CLI for on-device verification. Use `android layout` to check text and bounds. After fixing `[RUNTIME_ERROR] recovered`, use `android screen capture -o screen.png` to verify the rendered frame before querying the layout or interacting with the UI. If that command is unavailable or produces an unreadable image, use the ADB capture fallback in the hot-reload reference. If the watcher reports `code=COMPOSE_NO_FRAME`, inspect the on-device hot-reload logs and check whether the fixed UI appeared.
 
 ## 🚨 Common Pitfalls & Error Recovery
 - **Error: "Failed to communicate with daemon"**: The daemon isn't running. Run `debroid daemon &`.
