@@ -37,6 +37,26 @@ internal object ClassBytecodeAnalyzer {
         val constantFieldUpdates: List<StaticFieldUpdate>
     )
 
+    data class MemberKey(
+        val ownerInternal: String,
+        val name: String,
+        val descriptor: String
+    )
+
+    data class ComposableSingletonSlot(
+        val fieldName: String,
+        val fieldDesc: String,
+        val targetLambdaInternal: String,
+        val getterName: String?,
+        val getterDesc: String?
+    )
+
+    data class ClinitFieldMismatch(
+        val fieldName: String,
+        val expected: String,
+        val actual: String
+    )
+
     data class OutboundBytecodeImpact(
         val changedMembers: Set<Pair<String, String>> = emptySet(),
         val changedInlineFunctions: Set<Pair<String, String>> = emptySet(),
@@ -117,6 +137,8 @@ internal object ClassBytecodeAnalyzer {
         "startMovableGroup"
     )
     private val hrRenameSuffixRegex = Regex("\\\$hr\\d+")
+    private val singletonGetterSlotRegex = Regex("^getLambda-\\d+(?:\\\$hr\\d+)?(\\\$.*)$")
+    private val singletonFieldSlotRegex = Regex("^lambda-\\d+(?:\\\$hr\\d+)?$")
     private val lazyLayoutScopeDescriptors = setOf(
         "Landroidx/compose/foundation/lazy/LazyListScope;",
         "Landroidx/compose/foundation/lazy/grid/LazyGridScope;",
@@ -945,6 +967,218 @@ internal object ClassBytecodeAnalyzer {
         cpOut.writeTo(out)
         out.write(classBytes, cpEndOffset, classBytes.size - cpEndOffset)
         return out.toByteArray()
+    }
+
+    private fun normalizeSingletonMemberName(name: String): String {
+        val getterMatch = singletonGetterSlotRegex.matchEntire(name)
+        if (getterMatch != null) {
+            return "getLambda-SLOT${getterMatch.groupValues[1]}"
+        }
+        if (singletonFieldSlotRegex.matches(name)) {
+            return "lambda-SLOT"
+        }
+        return name
+    }
+
+    fun remapClassMemberNames(
+        classBytes: ByteArray,
+        fieldRenames: Map<MemberKey, String>,
+        methodRenames: Map<MemberKey, String>
+    ): ByteArray {
+        if ((fieldRenames.isEmpty() && methodRenames.isEmpty()) || classBytes.size < MIN_CLASS_BYTES) {
+            return classBytes
+        }
+        val buf = ByteBuffer.wrap(classBytes)
+        if (buf.int != CLASS_MAGIC) return classBytes
+        buf.short // minor
+        buf.short // major
+        val cpCount = buf.short.toInt() and U16_MASK
+        val cpStartOffset = buf.position()
+
+        val utf8BySlot = HashMap<Int, String>()
+        val utf8ToSlot = HashMap<String, Int>()
+        val classNameIdxBySlot = HashMap<Int, Int>()
+        val natBySlot = HashMap<Int, Pair<Int, Int>>()
+        data class MemberRefEntry(
+            val entryOffset: Int,
+            val tag: Int,
+            val classIdx: Int,
+            val natIdx: Int
+        )
+        val memberRefs = ArrayList<MemberRefEntry>()
+
+        var slot = 1
+        while (slot < cpCount) {
+            val entryStart = buf.position()
+            if (entryStart >= classBytes.size) return classBytes
+            val tag = buf.get().toInt() and 0xFF
+            when (tag) {
+                CP_TAG_UTF8 -> {
+                    if (buf.remaining() < 2) return classBytes
+                    val len = buf.short.toInt() and U16_MASK
+                    if (buf.remaining() < len) return classBytes
+                    val s = String(classBytes, buf.position(), len, Charsets.UTF_8)
+                    buf.position(buf.position() + len)
+                    utf8BySlot[slot] = s
+                    utf8ToSlot.putIfAbsent(s, slot)
+                    slot += 1
+                }
+                CP_TAG_CLASS -> {
+                    if (buf.remaining() < 2) return classBytes
+                    classNameIdxBySlot[slot] = buf.short.toInt() and U16_MASK
+                    slot += 1
+                }
+                CP_TAG_STRING, CP_TAG_METHOD_TYPE, CP_TAG_MODULE, CP_TAG_PACKAGE -> {
+                    if (buf.remaining() < 2) return classBytes
+                    buf.position(buf.position() + 2)
+                    slot += 1
+                }
+                CP_TAG_METHOD_HANDLE -> {
+                    if (buf.remaining() < 3) return classBytes
+                    buf.position(buf.position() + 3)
+                    slot += 1
+                }
+                CP_TAG_FIELDREF, CP_TAG_METHODREF, CP_TAG_INTERFACE_METHODREF -> {
+                    if (buf.remaining() < 4) return classBytes
+                    val clsIdx = buf.short.toInt() and U16_MASK
+                    val natIdx = buf.short.toInt() and U16_MASK
+                    memberRefs.add(MemberRefEntry(entryStart, tag, clsIdx, natIdx))
+                    slot += 1
+                }
+                CP_TAG_NAME_AND_TYPE -> {
+                    if (buf.remaining() < 4) return classBytes
+                    val nameIdx = buf.short.toInt() and U16_MASK
+                    val descIdx = buf.short.toInt() and U16_MASK
+                    natBySlot[slot] = nameIdx to descIdx
+                    slot += 1
+                }
+                CP_TAG_INTEGER, CP_TAG_FLOAT, CP_TAG_DYNAMIC, CP_TAG_INVOKE_DYNAMIC -> {
+                    if (buf.remaining() < 4) return classBytes
+                    buf.position(buf.position() + 4)
+                    slot += 1
+                }
+                CP_TAG_LONG, CP_TAG_DOUBLE -> {
+                    if (buf.remaining() < 8) return classBytes
+                    buf.position(buf.position() + 8)
+                    slot += 2
+                }
+                else -> return classBytes
+            }
+        }
+        val cpEndOffset = buf.position()
+
+        // Locate this_class, fields, and methods
+        if (buf.remaining() < 8) return classBytes
+        buf.short // access_flags
+        val thisClassIdx = buf.short.toInt() and U16_MASK
+        buf.short // super_class
+        val ifaceCount = buf.short.toInt() and U16_MASK
+        if (buf.remaining() < ifaceCount * 2) return classBytes
+        buf.position(buf.position() + ifaceCount * 2)
+        val thisInternal = classNameIdxBySlot[thisClassIdx]?.let { utf8BySlot[it] }.orEmpty()
+
+        data class DeclPatch(val nameOffset: Int, val newName: String)
+        val declPatches = ArrayList<DeclPatch>()
+
+        fun scanMemberDecls(renames: Map<MemberKey, String>): Boolean {
+            if (buf.remaining() < 2) return false
+            val count = buf.short.toInt() and U16_MASK
+            repeat(count) {
+                if (buf.remaining() < 8) return false
+                buf.short // access_flags
+                val nameOffset = buf.position()
+                val nameIdx = buf.short.toInt() and U16_MASK
+                val descIdx = buf.short.toInt() and U16_MASK
+                val attrCount = buf.short.toInt() and U16_MASK
+                val name = utf8BySlot[nameIdx]
+                val desc = utf8BySlot[descIdx]
+                if (name != null && desc != null) {
+                    val newName = renames[MemberKey(thisInternal, name, desc)]
+                    if (newName != null && newName != name) {
+                        declPatches.add(DeclPatch(nameOffset, newName))
+                    }
+                }
+                repeat(attrCount) {
+                    if (buf.remaining() < 6) return false
+                    buf.short // attr_name
+                    val attrLen = buf.int
+                    if (attrLen < 0 || buf.remaining() < attrLen) return false
+                    buf.position(buf.position() + attrLen)
+                }
+            }
+            return true
+        }
+        if (!scanMemberDecls(fieldRenames)) return classBytes
+        if (!scanMemberDecls(methodRenames)) return classBytes
+
+        data class RefPatch(val natFieldOffset: Int, val newName: String, val descIdx: Int)
+        val refPatches = ArrayList<RefPatch>()
+        for (ref in memberRefs) {
+            val owner = classNameIdxBySlot[ref.classIdx]?.let { utf8BySlot[it] } ?: continue
+            val (nameIdx, descIdx) = natBySlot[ref.natIdx] ?: continue
+            val name = utf8BySlot[nameIdx] ?: continue
+            val desc = utf8BySlot[descIdx] ?: continue
+            val map = if (ref.tag == CP_TAG_FIELDREF) fieldRenames else methodRenames
+            val newName = map[MemberKey(owner, name, desc)] ?: continue
+            if (newName != name) {
+                refPatches.add(RefPatch(ref.entryOffset + 3, newName, descIdx))
+            }
+        }
+
+        if (declPatches.isEmpty() && refPatches.isEmpty()) return classBytes
+
+        val extraCp = ByteArrayOutputStream()
+        var nextCpSlot = cpCount
+        val extraNatToSlot = HashMap<Pair<Int, Int>, Int>()
+
+        fun getOrAddUtf8(value: String): Int {
+            utf8ToSlot[value]?.let { return it }
+            val encoded = value.toByteArray(Charsets.UTF_8)
+            val assigned = nextCpSlot++
+            extraCp.write(CP_TAG_UTF8)
+            writeU2(extraCp, encoded.size)
+            extraCp.write(encoded)
+            utf8ToSlot[value] = assigned
+            return assigned
+        }
+
+        fun getOrAddNat(nameIdx: Int, descIdx: Int): Int {
+            extraNatToSlot[nameIdx to descIdx]?.let { return it }
+            val assigned = nextCpSlot++
+            extraCp.write(CP_TAG_NAME_AND_TYPE)
+            writeU2(extraCp, nameIdx)
+            writeU2(extraCp, descIdx)
+            extraNatToSlot[nameIdx to descIdx] = assigned
+            return assigned
+        }
+
+        val cloned = classBytes.clone()
+        for (patch in refPatches) {
+            val newNameIdx = getOrAddUtf8(patch.newName)
+            val newNatIdx = getOrAddNat(newNameIdx, patch.descIdx)
+            if (nextCpSlot > U16_MASK) return classBytes
+            cloned[patch.natFieldOffset] = ((newNatIdx ushr 8) and 0xFF).toByte()
+            cloned[patch.natFieldOffset + 1] = (newNatIdx and 0xFF).toByte()
+        }
+        for (patch in declPatches) {
+            val newNameIdx = getOrAddUtf8(patch.newName)
+            if (nextCpSlot > U16_MASK) return classBytes
+            cloned[patch.nameOffset] = ((newNameIdx ushr 8) and 0xFF).toByte()
+            cloned[patch.nameOffset + 1] = (newNameIdx and 0xFF).toByte()
+        }
+
+        val out = ByteArrayOutputStream(cloned.size + extraCp.size())
+        out.write(cloned, 0, cpStartOffset - 2)
+        writeU2(out, nextCpSlot)
+        out.write(cloned, cpStartOffset, cpEndOffset - cpStartOffset)
+        extraCp.writeTo(out)
+        out.write(cloned, cpEndOffset, cloned.size - cpEndOffset)
+        return out.toByteArray()
+    }
+
+    fun extractDeclaredMemberNames(classBytes: ByteArray): Pair<Set<String>, Set<String>> {
+        val cls = runCatching { parseDetailedClass(classBytes) }.getOrNull() ?: return emptySet<String>() to emptySet()
+        return cls.fields.map { it.name }.toSet() to cls.methods.map { it.name }.toSet()
     }
 
     private class ClassRenameRule(
@@ -1798,6 +2032,123 @@ internal object ClassBytecodeAnalyzer {
         )
     }
 
+    fun extractActiveClinitFieldTargets(classBytes: ByteArray): Map<Pair<String, String>, String> {
+        val cls = runCatching { parseDetailedClass(classBytes) }.getOrNull() ?: return emptyMap()
+        val clinit = cls.methods.firstOrNull { it.name == "<clinit>" && it.descriptor == "()V" } ?: return emptyMap()
+        val code = clinit.codeBytes ?: return emptyMap()
+        val insns = walkBytecode(cls, code)
+        if (insns.isEmpty()) return emptyMap()
+        val segments = segmentClinit(cls, clinit)
+        if (segments.isEmpty()) return emptyMap()
+
+        val result = LinkedHashMap<Pair<String, String>, String>()
+        for (seg in segments) {
+            val segInsns = insns.filter { it.pc >= seg.startPc && it.pc < seg.putstaticPc }
+            var target: String? = null
+            for (sInsn in segInsns) {
+                when (sInsn.opcode) {
+                    0xB2 -> { // getstatic
+                        val ref = cls.resolveMemberRef(sInsn.operand)
+                        if (ref != null && ref.second == "INSTANCE" && ref.first != cls.thisInternalName) {
+                            target = "CLASS:${ref.first}"
+                        }
+                    }
+                    0xBB -> { // new
+                        val created = cls.resolveClassName(sInsn.operand)
+                        if (created.isNotEmpty() && created != cls.thisInternalName) {
+                            target = "CLASS:$created"
+                        }
+                    }
+                    0xBA -> { // invokedynamic
+                        val indy = cls.invokeDynamicByCp[sInsn.operand]
+                        val bsmTarget = indy?.let { cls.bootstrapTargets[it.first] }
+                        if (bsmTarget != null) {
+                            target = "INDY:${bsmTarget.first}:${bsmTarget.second}"
+                        }
+                    }
+                }
+            }
+            result[seg.fieldName to seg.fieldDesc] = target ?: "SIG:${seg.signature}"
+        }
+        return result
+    }
+
+    fun extractComposableSingletonSlots(classBytes: ByteArray): List<ComposableSingletonSlot> {
+        val cls = runCatching { parseDetailedClass(classBytes) }.getOrNull() ?: return emptyList()
+        val targets = extractActiveClinitFieldTargets(classBytes)
+        if (targets.isEmpty()) return emptyList()
+
+        val getterByField = HashMap<Pair<String, String>, ParsedMethod>()
+        for (method in cls.methods) {
+            if (method.name == "<init>" || method.name == "<clinit>") continue
+            if (!method.descriptor.startsWith("()")) continue
+            val code = method.codeBytes ?: continue
+            val insns = walkBytecode(cls, code)
+            if (insns.size == 2 && insns[0].opcode == 0xB2 && insns[1].opcode == 0xB0) {
+                val ref = cls.resolveMemberRef(insns[0].operand)
+                if (ref != null && ref.first == cls.thisInternalName && method.descriptor == "()${ref.third}") {
+                    getterByField[ref.second to ref.third] = method
+                }
+            }
+        }
+
+        val slots = mutableListOf<ComposableSingletonSlot>()
+        for ((fieldKey, target) in targets) {
+            if (fieldKey.first == "INSTANCE" || fieldKey.first == "Companion") continue
+            if (!target.startsWith("CLASS:") && !target.startsWith("INDY:")) continue
+            val lambdaInternal = target.removePrefix("CLASS:")
+            val getter = getterByField[fieldKey]
+            slots.add(
+                ComposableSingletonSlot(
+                    fieldName = fieldKey.first,
+                    fieldDesc = fieldKey.second,
+                    targetLambdaInternal = lambdaInternal,
+                    getterName = getter?.name,
+                    getterDesc = getter?.descriptor
+                )
+            )
+        }
+        return slots
+    }
+
+    fun extractComposableSingletonIndyBodies(classBytes: ByteArray): Map<MemberKey, String> {
+        val cls = runCatching { parseDetailedClass(classBytes) }.getOrNull() ?: return emptyMap()
+        val methods = cls.methods.associateBy { "INDY:${it.name}:${it.descriptor}" }
+        val bodies = LinkedHashMap<MemberKey, String>()
+        for (target in extractActiveClinitFieldTargets(classBytes).values) {
+            val method = methods[target] ?: continue
+            val key = MemberKey(cls.thisInternalName, method.name, method.descriptor)
+            val body = normalizeMethodInstructions(cls, method, expandIndy = true, normalizeGroupKeys = true)
+            bodies[key] = "${method.accessFlags}:${method.descriptor}:${method.exceptionTableSig}|$body"
+        }
+        return bodies
+    }
+
+    fun verifyComposableSingletonsPatch(
+        previousRunningBytes: ByteArray?,
+        expectedCurrentBytes: ByteArray,
+        patchedBytes: ByteArray,
+        reinitClinit: Boolean
+    ): ClinitFieldMismatch? {
+        val expectedTargets = extractActiveClinitFieldTargets(expectedCurrentBytes)
+        if (expectedTargets.isEmpty()) return null
+        val previousTargets = previousRunningBytes?.let(::extractActiveClinitFieldTargets).orEmpty()
+        val activePatchedTargets = if (reinitClinit) extractActiveClinitFieldTargets(patchedBytes) else emptyMap()
+
+        for ((fieldKey, expectedTarget) in expectedTargets) {
+            if (fieldKey.first == "INSTANCE" || fieldKey.first == "Companion") continue
+            val resultingTarget = activePatchedTargets[fieldKey] ?: previousTargets[fieldKey]
+            if (resultingTarget != expectedTarget) {
+                return ClinitFieldMismatch(
+                    fieldName = fieldKey.first,
+                    expected = expectedTarget,
+                    actual = resultingTarget ?: "<uninitialized>"
+                )
+            }
+        }
+        return null
+    }
+
     private data class ClinitSegment(
         val fieldName: String,
         val fieldDesc: String,
@@ -1858,7 +2209,7 @@ internal object ClassBytecodeAnalyzer {
                                     methodsByKey = methodsByKey,
                                     expandIndy = true,
                                     normalizeGroupKeys = true,
-                                    stripHrRenames = true
+                                    stripHrRenames = false
                                 )
                             }
                         sigBuilder.append(token).append(';')
@@ -2422,7 +2773,14 @@ internal object ClassBytecodeAnalyzer {
                 if (ref != null) {
                     val owner = norm(ref.first)
                     val desc = norm(ref.third)
-                    val base = "REF_${insn.opcode}:$owner.${ref.second}:$desc"
+                    val memberName = if (siblingRefNormalizer != null &&
+                        ref.first.substringAfterLast('/').startsWith("ComposableSingletons\$")
+                    ) {
+                        normalizeSingletonMemberName(ref.second)
+                    } else {
+                        ref.second
+                    }
+                    val base = "REF_${insn.opcode}:$owner.$memberName:$desc"
                     val isSelfCall = callerKey != null &&
                         ref.second == callerKey.first &&
                         ref.third == callerKey.second

@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
 import java.io.File
+import javax.tools.ToolProvider
 
 class HotReloadPrecisionTest {
 
@@ -135,8 +136,9 @@ class HotReloadPrecisionTest {
     }
 
     @Test
-    fun `prepareStaticFieldUpdates skips clinit rerun for unchanged ComposableSingletons lambda segments`() {
+    fun `prepareStaticFieldUpdates skips unchanged ComposableSingletons segments and reruns hr-renamed targets`() {
         val v1 = buildComposableSingletonsClass(lambda1Target = "com/example/LambdaA", extraLambda2 = false)
+        val v1Same = buildComposableSingletonsClass(lambda1Target = "com/example/LambdaA", extraLambda2 = false)
         val v2RenamedTarget = buildComposableSingletonsClass(
             lambda1Target = "com/example/LambdaA\$hr3",
             extraLambda2 = false
@@ -146,13 +148,20 @@ class HotReloadPrecisionTest {
             extraLambda2 = true
         )
 
-        // Unchanged lambda-1 (even with $hr3 rename suffix) -> reinitClinit MUST be false!
-        val unchanged = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(v1, v2RenamedTarget)
+        // Identical target class -> reinitClinit MUST be false!
+        val unchanged = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(v1, v1Same)
         assertFalse(unchanged.reinitClinit)
 
-        // Added lambda-2 -> reinitClinit MUST be true!
+        // Target class changed to a brand-new $hr3 class -> reinitClinit MUST be true so the field updates!
+        val renamed = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(v1, v2RenamedTarget)
+        assertTrue(renamed.reinitClinit)
+
+        // Added lambda-2 with unchanged lambda-1 -> reinitClinit MUST be true, and only lambda-2 stays active!
         val added = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(v1, v3AddedLambda2)
         assertTrue(added.reinitClinit)
+        val activeAfterAdd = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(added.patchedClassBytes)
+        assertFalse(("lambda-1" to "Ljava/lang/Object;") in activeAfterAdd)
+        assertTrue(("lambda-2" to "Ljava/lang/Object;") in activeAfterAdd)
     }
 
     @Test
@@ -193,20 +202,20 @@ class HotReloadPrecisionTest {
             12-08 16:38:00.102 9999 9999 E ComposeInternal: 	at androidx.compose.runtime.internal.ComposableLambdaImpl.invoke(ComposableLambda.kt:130)
         """.trimIndent()
 
-        var timeSeq = 0
         val adbManager = mockk<AdbManager>(relaxed = true)
         every { adbManager.isAppDebuggable("com.example.app") } returns Result.success(true)
         every { adbManager.findPid("com.example.app") } returns Result.success(9999)
-        every { adbManager.runShell("date '+%m-%d %H:%M:%S.000'") } answers {
-            timeSeq++
-            Result.success("12-08 16:38:0$timeSeq.000")
-        }
-        // Logcat -t 150 still holds the stale ComposeInternal block from the earlier throw,
-        // while logcat -T '<sinceTime>' returns empty for a clean reload!
+        every { adbManager.runShell("date '+%m-%d %H:%M:%S.%3N'") } returnsMany listOf(
+            Result.success("12-08 16:38:00.050"),
+            Result.success("12-08 16:38:00.400"),
+            Result.success("12-08 16:38:00.700")
+        )
+        // The throw and fix are in the same device second. Only a millisecond cursor excludes the old error.
         every { adbManager.runShell("logcat", "-b", "main,crash", "-d", "-t", any()) } returns
             Result.success(staleComposeBlock)
         every { adbManager.runShell(match { it.startsWith("logcat -b main,crash -d -T ") }) } returns
-            Result.success("")
+            Result.success(staleComposeBlock)
+        every { adbManager.runShell("logcat -b main,crash -d -T '12-08 16:38:00.400'") } returns Result.success("")
 
         val dexFile = File(tempDir, "redefine_0.dex").apply { writeBytes(byteArrayOf(1)) }
         val compiler = mockk<IncrementalDexCompiler>(relaxed = true)
@@ -436,6 +445,353 @@ class HotReloadPrecisionTest {
         val res3 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "st3"))
         assertTrue(res3 is CompilationOutcome.Success)
         assertTrue((res3 as CompilationOutcome.Success).classPayloads.isEmpty())
+    }
+
+    @Test
+    fun `prepareStaticFieldUpdates reruns clinit for hr-suffixed lambda and verifier catches skipped fields`() {
+        val prevHolder = buildComposableSingletonsClass(
+            lambda1Target = "com/example/ComposableSingletons\$ScreenKt\$lambda-1\$1",
+            extraLambda2 = false
+        )
+        val currHolder = buildComposableSingletonsClass(
+            lambda1Target = "com/example/ComposableSingletons\$ScreenKt\$lambda-1\$1\$hr1",
+            extraLambda2 = false
+        )
+
+        val diff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(prevHolder, currHolder)
+        assertTrue(
+            diff.reinitClinit,
+            "Changing lambda-1 initializer from lambda-1\$1 to lambda-1\$1\$hr1 must trigger <clinit> re-run"
+        )
+        val activeTargets = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(diff.patchedClassBytes)
+        assertEquals(
+            "CLASS:com/example/ComposableSingletons\$ScreenKt\$lambda-1\$1\$hr1",
+            activeTargets["lambda-1" to "Ljava/lang/Object;"]
+        )
+        assertEquals(
+            null,
+            ClassBytecodeAnalyzer.verifyComposableSingletonsPatch(
+                previousRunningBytes = prevHolder,
+                expectedCurrentBytes = currHolder,
+                patchedBytes = diff.patchedClassBytes,
+                reinitClinit = diff.reinitClinit
+            )
+        )
+
+        // Verifier must catch if reinitClinit were skipped (would leave stale lambda-1$1 in lambda-1).
+        val mismatch = ClassBytecodeAnalyzer.verifyComposableSingletonsPatch(
+            previousRunningBytes = prevHolder,
+            expectedCurrentBytes = currHolder,
+            patchedBytes = currHolder,
+            reinitClinit = false
+        )
+        assertTrue(mismatch != null, "Expected verifier to detect stale lambda-1 field")
+        assertEquals("lambda-1", mismatch!!.fieldName)
+    }
+
+    @Test
+    fun `shifted invokedynamic singleton bodies keep their running slots`() {
+        val app = File(tempDir, "indy-app").apply { mkdirs() }
+        val classes = File(app, "build/tmp/kotlin-classes/debug").apply { mkdirs() }
+        val source = File(app, "src/main/kotlin/com/example/Screen.kt").apply {
+            parentFile.mkdirs()
+            writeText("package com.example\n")
+        }
+        val holderName = "ComposableSingletons\$ScreenKt"
+        val holderClass = File(classes, "com/example/$holderName.class")
+        val holderSource = File(tempDir, "$holderName.java")
+        fun compileHolder(vararg slots: Triple<Int, String, String>) {
+            val declarations = slots.joinToString("\n") { (slot, method, literal) ->
+                "static Supplier<String> lambda\$$slot = $holderName::$method; " +
+                    "static String $method() { return \"$literal\"; }"
+            }
+            holderSource.writeText(
+                """
+                package com.example;
+                import java.util.function.Supplier;
+                public class $holderName {
+                $declarations
+                }
+                """.trimIndent()
+            )
+            assertEquals(
+                0,
+                ToolProvider.getSystemJavaCompiler().run(
+                    null,
+                    null,
+                    null,
+                    "-d",
+                    classes.absolutePath,
+                    holderSource.absolutePath
+                )
+            )
+        }
+
+        compileHolder(Triple(10, "first", "Go"), Triple(11, "second", "Go"), Triple(12, "footer", "Footer"))
+        val baseline = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(holderClass.readBytes())
+        var patchedHolder = ByteArray(0)
+        val runner = object : CommandRunner {
+            override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
+                if (command.first() != "/mock/d8") {
+                    compileHolder(
+                        Triple(10, "newRow", "New row"),
+                        Triple(20, "firstMoved", "Go"),
+                        Triple(21, "secondMoved", "Go"),
+                        Triple(22, "footerMoved", "Footer")
+                    )
+                    holderClass.setLastModified(holderClass.lastModified() + 5_000L)
+                    return Result.success("BUILD SUCCESSFUL")
+                }
+                patchedHolder = File(command.single { it.endsWith(".class") }).readBytes()
+                val outDir = File(command[command.indexOf("--output") + 1])
+                File(outDir, "com/example/$holderName.dex").apply {
+                    parentFile.mkdirs()
+                    writeBytes(byteArrayOf(0x64, 0x65, 0x78))
+                }
+                return Result.success("")
+            }
+        }
+        val module = GradleModule(":app", app, ModuleType.ANDROID_APP)
+        val compiler = IncrementalDexCompiler(tempDir, "debug", runner, d8PathProvider = { "/mock/d8" })
+        compiler.snapshotModuleClasses(listOf(module))
+
+        val patch = compiler.compileAndDex(mapOf(module to listOf(source)), File(tempDir, "indy-staging"))
+            as CompilationOutcome.Success
+        assertTrue(patch.classPayloads.single().reinitClinit)
+        val updates = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(patchedHolder)
+        assertEquals(
+            mapOf(
+                ("lambda\$10\$hr1" to "Ljava/util/function/Supplier;") to
+                    "INDY:newRow:()Ljava/lang/String;"
+            ),
+            updates
+        )
+        assertTrue(updates.keys.intersect(baseline.keys).isEmpty())
+    }
+
+    @Test
+    fun `inserting lambda before unscoped and repeated dialog lambdas preserves exact holder field mapping`() {
+        val root = File(tempDir, "dialog-list-proj").apply { mkdirs() }
+        val appDir = File(root, "app").apply { mkdirs() }
+        val srcFile = File(appDir, "src/main/kotlin/com/example/DialogList.kt").apply {
+            parentFile.mkdirs()
+            writeText("package com.example\n")
+        }
+        val clsDir = File(appDir, "build/tmp/kotlin-classes/debug/com/example").apply { mkdirs() }
+        val appMod = GradleModule(":app", appDir, ModuleType.ANDROID_APP)
+
+        val holderInternal = "com/example/ComposableSingletons\$DialogListKt"
+        val f2 = "Lkotlin/jvm/functions/Function2;"
+        val f3 = "Lkotlin/jvm/functions/Function3;"
+
+        fun writeHolderAndCallers(
+            slots: List<Triple<String, String, String>>,
+            dialog1Calls: List<Pair<String, String>>,
+            dialog2Calls: List<Pair<String, String>>,
+            screenCalls: List<Pair<String, String>>,
+            bumpMs: Long = 0L
+        ) {
+            val files = mutableListOf<File>()
+            val holderFile = File(clsDir, "ComposableSingletons\$DialogListKt.class")
+            holderFile.writeBytes(buildRichComposableSingletonsClass(holderInternal, slots))
+            files.add(holderFile)
+
+            val d1File = File(clsDir, "DialogListKt\$Dialog1\$1.class")
+            d1File.writeBytes(
+                buildSingletonCallerClass("com/example/DialogListKt\$Dialog1\$1", holderInternal, dialog1Calls)
+            )
+            files.add(d1File)
+
+            val d2File = File(clsDir, "DialogListKt\$Dialog2\$1.class")
+            d2File.writeBytes(
+                buildSingletonCallerClass("com/example/DialogListKt\$Dialog2\$1", holderInternal, dialog2Calls)
+            )
+            files.add(d2File)
+
+            val screenFile = File(clsDir, "DialogListKt.class")
+            screenFile.writeBytes(
+                buildSingletonCallerClass("com/example/DialogListKt", holderInternal, screenCalls)
+            )
+            files.add(screenFile)
+
+            if (bumpMs > 0L) {
+                files.forEach { it.setLastModified(it.lastModified() + bumpMs) }
+            }
+        }
+
+        val l1 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-1\$1.class")
+        val l2 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-2\$1.class")
+        val l3 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-3\$1.class")
+        val l4 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-4\$1.class")
+        val l5 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-5\$1.class")
+        val l6 = File(clsDir, "ComposableSingletons\$DialogListKt\$lambda-6\$1.class")
+
+        // Baseline: unscoped Header (F2), two identical "Go" buttons (F3), "Cancel" (F3), "Footer" (F3)
+        l1.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-1\$1", 101, "Header"))
+        l2.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-2\$1", 102, "Go"))
+        l3.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-3\$1", 103, "Go"))
+        l4.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-4\$1", 104, "Cancel"))
+        l5.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-5\$1", 105, "Footer"))
+        val baselineSlots = listOf(
+            Triple("lambda-1", f2, "$holderInternal\$lambda-1\$1"),
+            Triple("lambda-2", f3, "$holderInternal\$lambda-2\$1"),
+            Triple("lambda-3", f3, "$holderInternal\$lambda-3\$1"),
+            Triple("lambda-4", f3, "$holderInternal\$lambda-4\$1"),
+            Triple("lambda-5", f3, "$holderInternal\$lambda-5\$1")
+        )
+        writeHolderAndCallers(
+            slots = baselineSlots,
+            dialog1Calls = listOf("getLambda-2\$app_debug" to "()$f3", "getLambda-4\$app_debug" to "()$f3"),
+            dialog2Calls = listOf("getLambda-3\$app_debug" to "()$f3"),
+            screenCalls = listOf("getLambda-1\$app_debug" to "()$f2", "getLambda-5\$app_debug" to "()$f3")
+        )
+        val baselineHolderTargets = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(
+            File(clsDir, "ComposableSingletons\$DialogListKt.class").readBytes()
+        )
+
+        var pass = 0
+        val d8InputBytesByPass = mutableMapOf<Int, Map<String, ByteArray>>()
+        val runner = object : CommandRunner {
+            override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
+                if (command.first() == "/mock/d8") {
+                    val outDir = File(command[command.indexOf("--output") + 1]).apply { mkdirs() }
+                    val captured = LinkedHashMap<String, ByteArray>()
+                    for (arg in command.filter { it.endsWith(".class") }) {
+                        val file = File(arg)
+                        val fileName = file.name.removeSuffix(".class").replace(Regex("^\\d+_"), "")
+                        captured["com.example.$fileName"] = file.readBytes()
+                        File(outDir, "com/example/$fileName.dex").apply {
+                            parentFile.mkdirs()
+                            writeBytes(byteArrayOf(0x64, 0x65, 0x78))
+                        }
+                    }
+                    d8InputBytesByPass[pass] = captured
+                    return Result.success("")
+                }
+                pass++
+                val bump = pass * 5_000L
+                when (pass) {
+                    1 -> {
+                        // Insert NEW_TOP (F3) before Header (F2) + Go + Go + Cancel + Footer -> shifts 1..5 to 2..6
+                        l1.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-1\$1", 201, "NEW_TOP"))
+                        l2.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-2\$1", 202, "Header"))
+                        l3.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-3\$1", 203, "Go"))
+                        l4.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-4\$1", 204, "Go"))
+                        l5.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-5\$1", 205, "Cancel"))
+                        l6.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-6\$1", 206, "Footer"))
+                        listOf(l1, l2, l3, l4, l5, l6).forEach { it.setLastModified(it.lastModified() + bump) }
+                        writeHolderAndCallers(
+                            slots = listOf(
+                                Triple("lambda-1", f3, "$holderInternal\$lambda-1\$1"),
+                                Triple("lambda-2", f2, "$holderInternal\$lambda-2\$1"),
+                                Triple("lambda-3", f3, "$holderInternal\$lambda-3\$1"),
+                                Triple("lambda-4", f3, "$holderInternal\$lambda-4\$1"),
+                                Triple("lambda-5", f3, "$holderInternal\$lambda-5\$1"),
+                                Triple("lambda-6", f3, "$holderInternal\$lambda-6\$1")
+                            ),
+                            dialog1Calls = listOf(
+                                "getLambda-3\$app_debug" to "()$f3",
+                                "getLambda-5\$app_debug" to "()$f3"
+                            ),
+                            dialog2Calls = listOf("getLambda-4\$app_debug" to "()$f3"),
+                            screenCalls = listOf(
+                                "getLambda-1\$app_debug" to "()$f3",
+                                "getLambda-2\$app_debug" to "()$f2",
+                                "getLambda-6\$app_debug" to "()$f3"
+                            ),
+                            bumpMs = bump
+                        )
+                    }
+                    2 -> {
+                        // Edit bottom Footer literal -> Footer_V2 (disk lambda-6$1 -> running lambda-5$1)
+                        l6.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-6\$1", 206, "Footer_V2"))
+                        l6.setLastModified(l6.lastModified() + bump)
+                    }
+                    3 -> {
+                        // Remove NEW_TOP -> back to 1..5
+                        l6.delete()
+                        l1.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-1\$1", 301, "Header"))
+                        l2.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-2\$1", 302, "Go"))
+                        l3.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-3\$1", 303, "Go"))
+                        l4.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-4\$1", 304, "Cancel"))
+                        l5.writeBytes(buildComposableClassNamed("$holderInternal\$lambda-5\$1", 305, "Footer_V2"))
+                        listOf(l1, l2, l3, l4, l5).forEach { it.setLastModified(it.lastModified() + bump) }
+                        writeHolderAndCallers(
+                            slots = baselineSlots,
+                            dialog1Calls = listOf(
+                                "getLambda-2\$app_debug" to "()$f3",
+                                "getLambda-4\$app_debug" to "()$f3"
+                            ),
+                            dialog2Calls = listOf("getLambda-3\$app_debug" to "()$f3"),
+                            screenCalls = listOf(
+                                "getLambda-1\$app_debug" to "()$f2",
+                                "getLambda-5\$app_debug" to "()$f3"
+                            ),
+                            bumpMs = bump
+                        )
+                    }
+                }
+                return Result.success("BUILD SUCCESSFUL")
+            }
+        }
+
+        val compiler = IncrementalDexCompiler(
+            projectRoot = root,
+            variant = "debug",
+            commandRunner = runner,
+            d8PathProvider = { "/mock/d8" }
+        )
+        compiler.snapshotModuleClasses(listOf(appMod))
+
+        // Pass 1: Insert NEW_TOP before unscoped Header + repeated Go/Cancel/Footer lambdas.
+        val res1 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "dl_st1"))
+        assertTrue(res1 is CompilationOutcome.Success)
+        val payloads1 = (res1 as CompilationOutcome.Success).classPayloads
+        val classNames1 = payloads1.map { it.className }.toSet()
+        // Both dialog callers AND all 5 existing singleton lambdas must be dropped!
+        assertEquals(
+            setOf(
+                "com.example.DialogListKt",
+                "com.example.ComposableSingletons\$DialogListKt",
+                "com.example.ComposableSingletons\$DialogListKt\$lambda-1\$1\$hr1"
+            ),
+            classNames1
+        )
+        val holderPayload1 = payloads1.first { it.className == "com.example.ComposableSingletons\$DialogListKt" }
+        assertTrue(holderPayload1.reinitClinit, "Holder must re-run <clinit> to initialize new slot")
+
+        // Simulate running the patched holder's <clinit> on top of baseline static fields and verify EVERY field!
+        val patchedHolderBytes1 = d8InputBytesByPass[1]!!["com.example.ComposableSingletons\$DialogListKt"]!!
+        val activeClinit1 = ClassBytecodeAnalyzer.extractActiveClinitFieldTargets(patchedHolderBytes1)
+        val simulatedFields1 = HashMap(baselineHolderTargets).apply { putAll(activeClinit1) }
+
+        // All 5 original slots must still point to their own running lambda classes (and were not overwritten!)
+        assertEquals("CLASS:$holderInternal\$lambda-1\$1", simulatedFields1["lambda-1" to f2])
+        assertEquals("CLASS:$holderInternal\$lambda-2\$1", simulatedFields1["lambda-2" to f3])
+        assertEquals("CLASS:$holderInternal\$lambda-3\$1", simulatedFields1["lambda-3" to f3])
+        assertEquals("CLASS:$holderInternal\$lambda-4\$1", simulatedFields1["lambda-4" to f3])
+        assertEquals("CLASS:$holderInternal\$lambda-5\$1", simulatedFields1["lambda-5" to f3])
+
+        // The new slot must be actively initialized in <clinit> to lambda-1$1$hr1 (never stale lambda-1$1!)
+        val newSlotEntries = activeClinit1.entries.filter { it.key.first.startsWith("lambda-1\$hr") }
+        assertEquals(1, newSlotEntries.size, "Expected exactly 1 newly initialized \$hr slot, got $activeClinit1")
+        assertEquals("CLASS:$holderInternal\$lambda-1\$1\$hr1", newSlotEntries.first().value)
+        assertEquals(f3, newSlotEntries.first().key.second)
+
+        // Pass 2: Edit Footer literal -> ONLY running lambda-5$1 redefined!
+        val res2 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "dl_st2"))
+        assertTrue(res2 is CompilationOutcome.Success)
+        val classes2 = (res2 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertEquals(listOf("com.example.ComposableSingletons\$DialogListKt\$lambda-5\$1"), classes2)
+
+        // Pass 3: Remove NEW_TOP -> no added $hr classes, dialog callers untouched!
+        val res3 = compiler.compileAndDex(mapOf(appMod to listOf(srcFile)), File(tempDir, "dl_st3"))
+        assertTrue(res3 is CompilationOutcome.Success)
+        val classes3 = (res3 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertTrue(classes3.none { it.contains("\$hr") }, "Expected no \$hr class added on revert, got $classes3")
+        assertTrue("com.example.DialogListKt\$Dialog1\$1" !in classes3)
+        assertTrue("com.example.DialogListKt\$Dialog2\$1" !in classes3)
+        assertTrue("com.example.DialogListKt" in classes3)
     }
 
     private fun buildSynthClassDex(
@@ -744,6 +1100,258 @@ class HotReloadPrecisionTest {
         u2(1)
         u4(clinitCode.size)
         out.write(clinitCode)
+        u2(0)
+        u2(0)
+        u2(0)
+        return out.toByteArray()
+    }
+
+    /**
+     * Builds a Kotlin 2.1-style `ComposableSingletons$<File>Kt` class with:
+     * - `public static final <holder> INSTANCE`
+     * - static fields `(fieldName, fieldDesc)`
+     * - instance getters `getLambda-N$app_debug() -> fieldDesc` doing `getstatic field; areturn`
+     * - `<clinit>` initializing each field from `getstatic <targetLambda>.INSTANCE` + `putstatic field`
+     */
+    private fun buildRichComposableSingletonsClass(
+        holderInternal: String,
+        slots: List<Triple<String, String, String>>
+    ): ByteArray {
+        val cpEntries = mutableListOf<ByteArray>()
+        val utf8Map = LinkedHashMap<String, Int>()
+        val classMap = LinkedHashMap<String, Int>()
+        val natMap = LinkedHashMap<Pair<Int, Int>, Int>()
+
+        fun addCp(bytes: ByteArray): Int {
+            cpEntries.add(bytes)
+            return cpEntries.size
+        }
+        fun u2Bytes(v: Int) = byteArrayOf(((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        fun utf8(s: String): Int = utf8Map.getOrPut(s) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            addCp(byteArrayOf(1) + u2Bytes(b.size) + b)
+        }
+        fun cls(internal: String): Int = classMap.getOrPut(internal) {
+            val idx = utf8(internal)
+            addCp(byteArrayOf(7) + u2Bytes(idx))
+        }
+        fun nat(name: String, desc: String): Int {
+            val key = utf8(name) to utf8(desc)
+            return natMap.getOrPut(key) {
+                addCp(byteArrayOf(12) + u2Bytes(key.first) + u2Bytes(key.second))
+            }
+        }
+        fun fieldRef(owner: String, name: String, desc: String): Int =
+            addCp(byteArrayOf(9) + u2Bytes(cls(owner)) + u2Bytes(nat(name, desc)))
+
+        val thisCls = cls(holderInternal)
+        val objCls = cls("java/lang/Object")
+        val codeUtf8 = utf8("Code")
+        val clinitUtf8 = utf8("<clinit>")
+        val voidDescUtf8 = utf8("()V")
+        val holderDesc = "L$holderInternal;"
+        val instNameUtf8 = utf8("INSTANCE")
+        val instDescUtf8 = utf8(holderDesc)
+
+        data class BuiltSlot(
+            val fieldNameIdx: Int,
+            val fieldDescIdx: Int,
+            val getterNameIdx: Int,
+            val getterDescIdx: Int,
+            val ownFieldRef: Int,
+            val targetInstRef: Int
+        )
+        val builtSlots = slots.map { (fieldName, fieldDesc, targetLambda) ->
+            val getterName = "get${fieldName.replaceFirstChar { it.uppercaseChar() }}\$app_debug"
+            val getterDesc = "()$fieldDesc"
+            BuiltSlot(
+                fieldNameIdx = utf8(fieldName),
+                fieldDescIdx = utf8(fieldDesc),
+                getterNameIdx = utf8(getterName),
+                getterDescIdx = utf8(getterDesc),
+                ownFieldRef = fieldRef(holderInternal, fieldName, fieldDesc),
+                targetInstRef = fieldRef(targetLambda, "INSTANCE", "L$targetLambda;")
+            )
+        }
+
+        val out = ByteArrayOutputStream()
+        fun u2(v: Int) {
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun u4(v: Int) {
+            out.write((v ushr 24) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+
+        u4(0xCAFEBABE.toInt())
+        u2(0)
+        u2(52)
+        u2(cpEntries.size + 1)
+        cpEntries.forEach { out.write(it) }
+
+        u2(0x0031) // public final super
+        u2(thisCls)
+        u2(objCls)
+        u2(0) // interfaces
+
+        // fields: INSTANCE + slots
+        u2(1 + builtSlots.size)
+        u2(0x0019) // public static final INSTANCE
+        u2(instNameUtf8)
+        u2(instDescUtf8)
+        u2(0)
+        for (s in builtSlots) {
+            u2(0x0009) // public static
+            u2(s.fieldNameIdx)
+            u2(s.fieldDescIdx)
+            u2(0)
+        }
+
+        // methods: <clinit> + getters
+        u2(1 + builtSlots.size)
+        val clinitCode = ByteArrayOutputStream()
+        for (s in builtSlots) {
+            clinitCode.write(0xB2) // getstatic target.INSTANCE
+            clinitCode.write((s.targetInstRef ushr 8) and 0xFF)
+            clinitCode.write(s.targetInstRef and 0xFF)
+            clinitCode.write(0xB3) // putstatic this.lambda-N
+            clinitCode.write((s.ownFieldRef ushr 8) and 0xFF)
+            clinitCode.write(s.ownFieldRef and 0xFF)
+        }
+        clinitCode.write(0xB1) // return
+        val clinitBytes = clinitCode.toByteArray()
+        u2(0x0008) // static <clinit>
+        u2(clinitUtf8)
+        u2(voidDescUtf8)
+        u2(1)
+        u2(codeUtf8)
+        u4(12 + clinitBytes.size)
+        u2(2)
+        u2(1)
+        u4(clinitBytes.size)
+        out.write(clinitBytes)
+        u2(0)
+        u2(0)
+
+        for (s in builtSlots) {
+            val getterCode = byteArrayOf(
+                0xB2.toByte(),
+                ((s.ownFieldRef ushr 8) and 0xFF).toByte(),
+                (s.ownFieldRef and 0xFF).toByte(),
+                0xB0.toByte() // areturn
+            )
+            u2(0x0011) // public final
+            u2(s.getterNameIdx)
+            u2(s.getterDescIdx)
+            u2(1)
+            u2(codeUtf8)
+            u4(12 + getterCode.size)
+            u2(2)
+            u2(1)
+            u4(getterCode.size)
+            out.write(getterCode)
+            u2(0)
+            u2(0)
+        }
+
+        u2(0) // class attributes
+        return out.toByteArray()
+    }
+
+    /**
+     * Builds a class (either screen Kt or dialog inner lambda) that invokes `holderInternal.INSTANCE.<getter>()`.
+     */
+    private fun buildSingletonCallerClass(
+        internalName: String,
+        holderInternal: String,
+        getterCalls: List<Pair<String, String>>
+    ): ByteArray {
+        val cpEntries = mutableListOf<ByteArray>()
+        val utf8Map = LinkedHashMap<String, Int>()
+        val classMap = LinkedHashMap<String, Int>()
+        val natMap = LinkedHashMap<Pair<Int, Int>, Int>()
+
+        fun addCp(bytes: ByteArray): Int {
+            cpEntries.add(bytes)
+            return cpEntries.size
+        }
+        fun u2Bytes(v: Int) = byteArrayOf(((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        fun utf8(s: String): Int = utf8Map.getOrPut(s) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            addCp(byteArrayOf(1) + u2Bytes(b.size) + b)
+        }
+        fun cls(internal: String): Int = classMap.getOrPut(internal) {
+            val idx = utf8(internal)
+            addCp(byteArrayOf(7) + u2Bytes(idx))
+        }
+        fun nat(name: String, desc: String): Int {
+            val key = utf8(name) to utf8(desc)
+            return natMap.getOrPut(key) {
+                addCp(byteArrayOf(12) + u2Bytes(key.first) + u2Bytes(key.second))
+            }
+        }
+        fun fieldRef(owner: String, name: String, desc: String): Int =
+            addCp(byteArrayOf(9) + u2Bytes(cls(owner)) + u2Bytes(nat(name, desc)))
+        fun methodRef(owner: String, name: String, desc: String): Int =
+            addCp(byteArrayOf(10) + u2Bytes(cls(owner)) + u2Bytes(nat(name, desc)))
+
+        val thisCls = cls(internalName)
+        val objCls = cls("java/lang/Object")
+        val codeUtf8 = utf8("Code")
+        val invokeUtf8 = utf8("render")
+        val voidDescUtf8 = utf8("()V")
+        val holderInstRef = fieldRef(holderInternal, "INSTANCE", "L$holderInternal;")
+        val callRefs = getterCalls.map { (name, desc) -> methodRef(holderInternal, name, desc) }
+
+        val out = ByteArrayOutputStream()
+        fun u2(v: Int) {
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun u4(v: Int) {
+            out.write((v ushr 24) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+
+        u4(0xCAFEBABE.toInt())
+        u2(0)
+        u2(52)
+        u2(cpEntries.size + 1)
+        cpEntries.forEach { out.write(it) }
+
+        u2(0x0021)
+        u2(thisCls)
+        u2(objCls)
+        u2(0)
+        u2(0) // fields
+        u2(1) // 1 method: render()V
+        val code = ByteArrayOutputStream()
+        for (mRef in callRefs) {
+            code.write(0xB2) // getstatic holder.INSTANCE
+            code.write((holderInstRef ushr 8) and 0xFF)
+            code.write(holderInstRef and 0xFF)
+            code.write(0xB6) // invokevirtual holder.getLambda-N$app_debug()
+            code.write((mRef ushr 8) and 0xFF)
+            code.write(mRef and 0xFF)
+            code.write(0x57) // pop
+        }
+        code.write(0xB1) // return
+        val codeBytes = code.toByteArray()
+        u2(0x0009)
+        u2(invokeUtf8)
+        u2(voidDescUtf8)
+        u2(1)
+        u2(codeUtf8)
+        u4(12 + codeBytes.size)
+        u2(2)
+        u2(1)
+        u4(codeBytes.size)
+        out.write(codeBytes)
         u2(0)
         u2(0)
         u2(0)

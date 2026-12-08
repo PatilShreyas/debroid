@@ -59,6 +59,10 @@ class IncrementalDexCompiler(
         mutableMapOf<String, MutableMap<String, List<Pair<String, String>>>>()
     private val activeClassRenamesByModule =
         mutableMapOf<String, MutableMap<String, String>>()
+    private val activeFieldRenamesByModule =
+        mutableMapOf<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>>()
+    private val activeMethodRenamesByModule =
+        mutableMapOf<String, MutableMap<ClassBytecodeAnalyzer.MemberKey, String>>()
     private val runningGroupKeyBytesByClass = mutableMapOf<String, ByteArray>()
     private val runningSyntheticsByOwner = mutableMapOf<String, List<DexSyntheticRewriter.SyntheticProfile>>()
     private val pendingUpdatedSyntheticsByOwner = LinkedHashMap<String, List<DexSyntheticRewriter.SyntheticProfile>>()
@@ -132,6 +136,8 @@ class IncrementalDexCompiler(
         knownModulesByPath.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        activeFieldRenamesByModule.clear()
+        activeMethodRenamesByModule.clear()
         runningGroupKeyBytesByClass.clear()
         runningSyntheticsByOwner.clear()
         pendingUpdatedSyntheticsByOwner.clear()
@@ -327,6 +333,8 @@ class IncrementalDexCompiler(
         cumulativeStubsByModule.clear()
         redirectedInterfacesByModule.clear()
         activeClassRenamesByModule.clear()
+        activeFieldRenamesByModule.clear()
+        activeMethodRenamesByModule.clear()
         runningGroupKeyBytesByClass.clear()
         runningSyntheticsByOwner.clear()
         pendingUpdatedSyntheticsByOwner.clear()
@@ -1157,7 +1165,16 @@ class IncrementalDexCompiler(
         val activeRenames = activeClassRenamesByModule[module.gradlePath]
             ?.let { LinkedHashMap(it) }
             ?: LinkedHashMap()
+        val activeFieldRenames = activeFieldRenamesByModule[module.gradlePath]
+            ?.let { LinkedHashMap(it) }
+            ?: LinkedHashMap()
+        val activeMethodRenames = activeMethodRenamesByModule[module.gradlePath]
+            ?.let { LinkedHashMap(it) }
+            ?: LinkedHashMap()
         val newlyRenamedClasses = LinkedHashMap<String, String>()
+        val newlyRenamedFields = LinkedHashMap<ClassBytecodeAnalyzer.MemberKey, String>()
+        val newlyRenamedMethods = LinkedHashMap<ClassBytecodeAnalyzer.MemberKey, String>()
+        private val pairedSingletonHolders = HashSet<String>()
         val newlyRedirectedIfaces = LinkedHashMap<String, List<Pair<String, String>>>()
         val synthesizedDefaultImplsByClass = LinkedHashMap<String, Pair<File, ByteArray>>()
         val interfaceStaticFieldUpdates = mutableListOf<StaticFieldUpdate>()
@@ -1295,8 +1312,34 @@ class IncrementalDexCompiler(
             }
         }
 
-        @Suppress("CyclomaticComplexMethod")
+        @Suppress("CyclomaticComplexMethod", "LongMethod")
         fun detectAndRegisterAnonymousClassRenames() {
+            // Pair first, then drop: pull ALL renamable disk classes of any touched owner into
+            // pairing before any unchanged-class / namesake check can drop a shifted sibling.
+            val touchedOwners = HashSet<String>()
+            for ((diskClassName, fileAndBytes) in modifiedRawBytesByClass) {
+                val diskInt = diskClassName.replace('.', '/')
+                if (ClassBytecodeAnalyzer.isRenamableSyntheticOrAnonymousClass(fileAndBytes.second)) {
+                    touchedOwners.add(ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(diskInt))
+                } else {
+                    touchedOwners.add(diskInt)
+                }
+            }
+            if (touchedOwners.isEmpty()) return
+
+            for ((diskClassName, classFile) in candidateClasses) {
+                if (diskClassName in modifiedRawBytesByClass) continue
+                val diskInt = diskClassName.replace('.', '/')
+                if (!ClassBytecodeAnalyzer.isRenamableClassName(diskInt)) continue
+                val owner = ClassBytecodeAnalyzer.extractRenamableOwnerInternalName(diskInt)
+                if (owner !in touchedOwners) continue
+                if (!classFile.exists()) continue
+                val bytes = classFile.readBytes()
+                if (ClassBytecodeAnalyzer.isRenamableSyntheticOrAnonymousClass(bytes)) {
+                    modifiedRawBytesByClass[diskClassName] = classFile to bytes
+                }
+            }
+
             val renamableModified = modifiedRawBytesByClass.entries
                 .filter { (_, fileAndBytes) ->
                     ClassBytecodeAnalyzer.isRenamableSyntheticOrAnonymousClass(fileAndBytes.second)
@@ -1336,7 +1379,7 @@ class IncrementalDexCompiler(
                     claimedRunning.add(targetInt)
                 }
 
-                // Collect available running classes for this owner in natural order
+                // Collect available running classes for this owner in natural file order
                 data class RunningCandidate(
                     val internalName: String,
                     val bytes: ByteArray,
@@ -1362,12 +1405,21 @@ class IncrementalDexCompiler(
 
                 // Pass 1: Pair renumbered lambdas & anonymous classes by normalized content (1-to-1 in file order).
                 // When duplicate lambdas share a contentKey, pair strictly in natural file order so shifting
-                // doesn't swap two identical lambdas (e.g., two `item { Divider() }`).
+                // never collides or swaps two identical lambdas (e.g., repeated dialog "Go" / "Cancel" buttons).
                 val unmatched = mutableListOf<Map.Entry<String, Pair<File, ByteArray>>>()
                 val diskWithKeys = diskItems.map { entry ->
                     val diskInternal = entry.key.replace('.', '/')
+                    val keySourceBytes = if (activeFieldRenames.isNotEmpty() || activeMethodRenames.isNotEmpty()) {
+                        ClassBytecodeAnalyzer.remapClassMemberNames(
+                            entry.value.second,
+                            activeFieldRenames,
+                            activeMethodRenames
+                        )
+                    } else {
+                        entry.value.second
+                    }
                     val diskKey = ClassBytecodeAnalyzer.computeRenamableClassContentKey(
-                        entry.value.second,
+                        keySourceBytes,
                         ownerInternal
                     )
                     Triple(entry, diskInternal, diskKey)
@@ -1384,13 +1436,13 @@ class IncrementalDexCompiler(
                     val runGroup = runningByKey[contentKey].orEmpty()
                     if (runGroup.isEmpty()) continue
                     val runByInternal = runGroup.associateBy { it.internalName }
-                    val allStayAtPrevious = diskGroup.all { (_, dInt, _) ->
-                        val prevTarget = previousActiveRenames[dInt] ?: dInt
-                        prevTarget in runByInternal
-                    }
+                    val prevTargets = diskGroup.map { (_, dInt, _) -> previousActiveRenames[dInt] ?: dInt }
+                    val allStayAtPrevious = prevTargets.toSet().size == diskGroup.size &&
+                        prevTargets.all { it in runByInternal && it !in claimedRunning }
                     if (allStayAtPrevious && diskGroup.size == runGroup.size) {
-                        for ((_, dInt, _) in diskGroup) {
-                            val prevTarget = previousActiveRenames[dInt] ?: dInt
+                        for (i in diskGroup.indices) {
+                            val dInt = diskGroup[i].second
+                            val prevTarget = prevTargets[i]
                             if (claimedRunning.add(prevTarget)) {
                                 matchedTargetByDiskInternal[dInt] = prevTarget
                             }
@@ -1473,17 +1525,237 @@ class IncrementalDexCompiler(
                         }
                     }
                 }
+                if (ownerInternal.substringAfterLast('/').startsWith("ComposableSingletons\$")) {
+                    detectComposableSingletonSlotRenames(ownerInternal)
+                }
+            }
+        }
+
+        fun detectComposableSingletonSlotRenames() {
+            for (name in modifiedRawBytesByClass.keys) {
+                if (name.substringAfterLast('.').startsWith("ComposableSingletons\$")) {
+                    detectComposableSingletonSlotRenames(name.replace('.', '/'))
+                }
+            }
+        }
+
+        private fun matchSingletonIndyMethods(
+            runningHolder: ByteArray,
+            diskHolder: ByteArray,
+            previousRenames: Map<ClassBytecodeAnalyzer.MemberKey, String>,
+            reservedNames: Set<String>
+        ): Map<ClassBytecodeAnalyzer.MemberKey, String> {
+            val diskBodies = ClassBytecodeAnalyzer.extractComposableSingletonIndyBodies(diskHolder)
+            if (diskBodies.isEmpty()) return emptyMap()
+            val runningBodies = ClassBytecodeAnalyzer.extractComposableSingletonIndyBodies(runningHolder)
+            val runningByBody = runningBodies.entries.groupBy({ it.value }, { it.key })
+            val matched = LinkedHashMap<ClassBytecodeAnalyzer.MemberKey, String>()
+            val claimed = HashSet<ClassBytecodeAnalyzer.MemberKey>()
+            for ((key, body) in diskBodies) {
+                val candidate = runningByBody[body]?.firstOrNull { it !in claimed } ?: continue
+                claimed.add(candidate)
+                matched[key] = candidate.name
+            }
+            val diskNames = diskBodies.keys.mapTo(HashSet()) { it.name }
+            for (key in diskBodies.keys - matched.keys) {
+                val preferred = key.copy(name = previousRenames[key] ?: key.name)
+                if ((preferred in runningBodies || preferred.name !in reservedNames) && claimed.add(preferred)) {
+                    matched[key] = preferred.name
+                    continue
+                }
+                var fresh: ClassBytecodeAnalyzer.MemberKey
+                do {
+                    fresh = key.copy(name = "${key.name}\$hr${++classRenameCounter}")
+                } while (fresh.name in reservedNames || fresh.name in diskNames || !claimed.add(fresh))
+                matched[key] = fresh.name
+            }
+            return matched.filter { (key, target) -> key.name != target }
+        }
+
+        @Suppress("CyclomaticComplexMethod", "LongMethod")
+        private fun detectComposableSingletonSlotRenames(holderInternal: String) {
+            if (!pairedSingletonHolders.add(holderInternal)) return
+            val holderDot = holderInternal.replace('/', '.')
+            val runningHolderBytes = previousBytesMap[holderDot] ?: return
+            val diskHolderFileAndBytes = modifiedRawBytesByClass[holderDot]
+                ?: candidateClasses[holderDot]?.takeIf { it.exists() }?.let { it to it.readBytes() }
+                ?: return
+
+            val runningSlots = ClassBytecodeAnalyzer.extractComposableSingletonSlots(runningHolderBytes)
+            if (runningSlots.isEmpty()) return
+
+            val diskWithClassRenames = ClassBytecodeAnalyzer.remapInternalClassNames(
+                diskHolderFileAndBytes.second,
+                activeRenames
+            )
+            val prevFieldRenames = activeFieldRenames.filterKeys { it.ownerInternal == holderInternal }
+            val prevMethodRenames = activeMethodRenames.filterKeys { it.ownerInternal == holderInternal }
+            activeFieldRenames.keys.removeAll { it.ownerInternal == holderInternal }
+            activeMethodRenames.keys.removeAll { it.ownerInternal == holderInternal }
+
+            val runningSlotByLambda = HashMap<String, ClassBytecodeAnalyzer.ComposableSingletonSlot>()
+            val duplicateLambdaTargets = HashSet<String>()
+            for (slot in runningSlots) {
+                if (runningSlotByLambda.containsKey(slot.targetLambdaInternal)) {
+                    duplicateLambdaTargets.add(slot.targetLambdaInternal)
+                } else {
+                    runningSlotByLambda[slot.targetLambdaInternal] = slot
+                }
+            }
+            duplicateLambdaTargets.forEach { runningSlotByLambda.remove(it) }
+
+            val (runningFieldNames, runningMethodNames) =
+                ClassBytecodeAnalyzer.extractDeclaredMemberNames(runningHolderBytes)
+            val stubMembers = cumulativeStubsByModule[module.gradlePath]?.get(holderDot)
+            val reservedFieldNames = HashSet<String>(runningFieldNames).apply {
+                stubMembers?.fields?.forEach { add(it.name) }
+            }
+            val reservedMethodNames = HashSet<String>(runningMethodNames).apply {
+                stubMembers?.methods?.forEach { add(it.name) }
+            }
+
+            // Kotlin can put singleton lambda bodies in the holder itself. Stabilize their bootstrap
+            // method handles before pairing fields so D8 can reuse the running Function2/3 wrappers.
+            val indyMethodRenames = matchSingletonIndyMethods(
+                runningHolderBytes,
+                diskWithClassRenames,
+                prevMethodRenames,
+                reservedMethodNames
+            )
+            activeMethodRenames.putAll(indyMethodRenames)
+            newlyRenamedMethods.putAll(indyMethodRenames.filter { (key, name) -> prevMethodRenames[key] != name })
+            val normalizedHolder = ClassBytecodeAnalyzer.remapClassMemberNames(
+                diskWithClassRenames,
+                emptyMap(),
+                indyMethodRenames
+            )
+            val diskSlots = ClassBytecodeAnalyzer.extractComposableSingletonSlots(normalizedHolder)
+
+            val claimedRunningFields = HashSet<String>()
+            val claimedRunningMethods = HashSet<String>()
+            val unmatchedDiskSlots = mutableListOf<ClassBytecodeAnalyzer.ComposableSingletonSlot>()
+
+            // Pass 1: Keep paired lambdas in their exact running holder field & getter slot.
+            for (diskSlot in diskSlots) {
+                val runSlot = runningSlotByLambda[diskSlot.targetLambdaInternal]
+                val canReuseSlot = runSlot != null &&
+                    runSlot.fieldDesc == diskSlot.fieldDesc &&
+                    runSlot.getterDesc == diskSlot.getterDesc
+                val slotUnclaimed = runSlot != null &&
+                    runSlot.fieldName !in claimedRunningFields &&
+                    (runSlot.getterName == null || runSlot.getterName !in claimedRunningMethods)
+                if (canReuseSlot && slotUnclaimed) {
+                    val targetSlot = runSlot!!
+                    claimedRunningFields.add(targetSlot.fieldName)
+                    targetSlot.getterName?.let { claimedRunningMethods.add(it) }
+                    if (diskSlot.fieldName != targetSlot.fieldName) {
+                        val key = ClassBytecodeAnalyzer.MemberKey(
+                            holderInternal,
+                            diskSlot.fieldName,
+                            diskSlot.fieldDesc
+                        )
+                        activeFieldRenames[key] = targetSlot.fieldName
+                        if (prevFieldRenames[key] != targetSlot.fieldName) {
+                            newlyRenamedFields[key] = targetSlot.fieldName
+                        }
+                    }
+                    val diskGetter = diskSlot.getterName
+                    val diskGetterDesc = diskSlot.getterDesc
+                    val runGetter = targetSlot.getterName
+                    val hasChangedGetter = diskGetter != null &&
+                        diskGetterDesc != null &&
+                        runGetter != null &&
+                        diskGetter != runGetter
+                    if (hasChangedGetter) {
+                        val key = ClassBytecodeAnalyzer.MemberKey(holderInternal, diskGetter!!, diskGetterDesc!!)
+                        activeMethodRenames[key] = runGetter!!
+                        if (prevMethodRenames[key] != runGetter) {
+                            newlyRenamedMethods[key] = runGetter
+                        }
+                    }
+                } else {
+                    unmatchedDiskSlots.add(diskSlot)
+                }
+            }
+
+            // Pass 2: Assign fresh non-colliding $hr<n> slot names for new/shifted-in singleton lambdas.
+            for (diskSlot in unmatchedDiskSlots) {
+                val fieldFree = diskSlot.fieldName !in reservedFieldNames && diskSlot.fieldName !in claimedRunningFields
+                val getterFree = diskSlot.getterName == null ||
+                    (diskSlot.getterName !in reservedMethodNames && diskSlot.getterName !in claimedRunningMethods)
+                if (fieldFree && getterFree) {
+                    claimedRunningFields.add(diskSlot.fieldName)
+                    diskSlot.getterName?.let { claimedRunningMethods.add(it) }
+                    continue
+                }
+                var suffix: String
+                var freshField: String
+                do {
+                    suffix = "\$hr${++classRenameCounter}"
+                    freshField = "${diskSlot.fieldName}$suffix"
+                } while (freshField in reservedFieldNames || freshField in claimedRunningFields)
+                claimedRunningFields.add(freshField)
+
+                val fieldKey = ClassBytecodeAnalyzer.MemberKey(holderInternal, diskSlot.fieldName, diskSlot.fieldDesc)
+                activeFieldRenames[fieldKey] = freshField
+                if (prevFieldRenames[fieldKey] != freshField) {
+                    newlyRenamedFields[fieldKey] = freshField
+                }
+
+                if (diskSlot.getterName != null && diskSlot.getterDesc != null) {
+                    val freshGetter = allocateFreshSingletonGetterName(
+                        diskGetterName = diskSlot.getterName,
+                        suffix = suffix,
+                        usedMethodNames = reservedMethodNames + claimedRunningMethods
+                    )
+                    claimedRunningMethods.add(freshGetter)
+                    val methodKey = ClassBytecodeAnalyzer.MemberKey(
+                        holderInternal,
+                        diskSlot.getterName,
+                        diskSlot.getterDesc
+                    )
+                    activeMethodRenames[methodKey] = freshGetter
+                    if (prevMethodRenames[methodKey] != freshGetter) {
+                        newlyRenamedMethods[methodKey] = freshGetter
+                    }
+                }
+            }
+        }
+
+        private fun allocateFreshSingletonGetterName(
+            diskGetterName: String,
+            suffix: String,
+            usedMethodNames: Set<String>
+        ): String {
+            val dollarIdx = diskGetterName.indexOf('$')
+            fun buildName(tag: String): String = if (dollarIdx > 0) {
+                diskGetterName.substring(0, dollarIdx) + tag + diskGetterName.substring(dollarIdx)
+            } else {
+                diskGetterName + tag
+            }
+            val primary = buildName(suffix)
+            if (primary !in usedMethodNames) return primary
+            var bump = 1
+            while (true) {
+                val alt = buildName("${suffix}_$bump")
+                if (alt !in usedMethodNames) return alt
+                bump++
             }
         }
 
         fun collectNewlyRenamedClassCallers() {
-            if (newlyRenamedClasses.isEmpty()) return
+            if (newlyRenamedClasses.isEmpty() && newlyRenamedFields.isEmpty() && newlyRenamedMethods.isEmpty()) return
             for ((className, classFile) in currentClasses) {
                 if (className in modifiedRawBytesByClass || className in synthesizedDefaultImplsByClass) {
                     continue
                 }
                 val rawBytes = classFile.readBytes()
-                val rewritten = ClassBytecodeAnalyzer.remapInternalClassNames(rawBytes, newlyRenamedClasses)
+                var rewritten = ClassBytecodeAnalyzer.remapInternalClassNames(rawBytes, newlyRenamedClasses)
+                rewritten = ClassBytecodeAnalyzer.remapClassMemberNames(
+                    rewritten,
+                    newlyRenamedFields,
+                    newlyRenamedMethods
+                )
                 if (rewritten !== rawBytes && !rewritten.contentEquals(rawBytes)) {
                     modifiedRawBytesByClass[className] = classFile to rawBytes
                 }
@@ -1543,12 +1815,21 @@ class IncrementalDexCompiler(
             val analyzeStart = System.currentTimeMillis()
             state.collectNewlyRedirectedInterfaceCallers()
             state.detectAndRegisterAnonymousClassRenames()
+            state.detectComposableSingletonSlotRenames()
             state.collectNewlyRenamedClassCallers()
-            if (state.activeRenames.isNotEmpty() && state.synthesizedDefaultImplsByClass.isNotEmpty()) {
+            val hasActiveRenames = state.activeRenames.isNotEmpty() ||
+                state.activeFieldRenames.isNotEmpty() ||
+                state.activeMethodRenames.isNotEmpty()
+            if (hasActiveRenames && state.synthesizedDefaultImplsByClass.isNotEmpty()) {
                 for ((defaultImplsName, fileAndBytes) in state.synthesizedDefaultImplsByClass.entries.toList()) {
-                    val remapped = ClassBytecodeAnalyzer.remapInternalClassNames(
+                    val remappedClasses = ClassBytecodeAnalyzer.remapInternalClassNames(
                         fileAndBytes.second,
                         state.activeRenames
+                    )
+                    val remapped = ClassBytecodeAnalyzer.remapClassMemberNames(
+                        remappedClasses,
+                        state.activeFieldRenames,
+                        state.activeMethodRenames
                     )
                     state.synthesizedDefaultImplsByClass[defaultImplsName] = fileAndBytes.first to remapped
                 }
@@ -1556,9 +1837,14 @@ class IncrementalDexCompiler(
             state.modifiedRawBytesByClass.putAll(state.synthesizedDefaultImplsByClass)
 
             for ((diskClassName, fileAndBytes) in state.modifiedRawBytesByClass) {
-                val remappedBytes = ClassBytecodeAnalyzer.remapInternalClassNames(
+                val remappedClassBytes = ClassBytecodeAnalyzer.remapInternalClassNames(
                     fileAndBytes.second,
                     state.activeRenames
+                )
+                val remappedBytes = ClassBytecodeAnalyzer.remapClassMemberNames(
+                    remappedClassBytes,
+                    state.activeFieldRenames,
+                    state.activeMethodRenames
                 )
                 val effectiveClassName = ClassBytecodeAnalyzer.remapSingleInternalClassName(
                     diskClassName.replace('.', '/'),
@@ -1584,6 +1870,8 @@ class IncrementalDexCompiler(
             classBytesByModule[modPath] = state.updatedBytesMap
             redirectedInterfacesByModule[modPath] = state.redirectedIfaces
             activeClassRenamesByModule[modPath] = state.activeRenames
+            activeFieldRenamesByModule[modPath] = state.activeFieldRenames
+            activeMethodRenamesByModule[modPath] = state.activeMethodRenames
         }
         val totalMs = System.currentTimeMillis() - totalStartMs
         verboseLogger?.log(
@@ -1642,9 +1930,21 @@ class IncrementalDexCompiler(
                 return null
             }
         }
+        val isComposableSingletonsHolder = className.substringAfterLast('.').startsWith("ComposableSingletons\$") &&
+            !ClassBytecodeAnalyzer.isRenamableClassName(className.replace('.', '/'))
         if (hiltPrevBytes != null) {
             val changeKind = ClassBytecodeAnalyzer.classifyExecutableChange(hiltPrevBytes, hiltCurrentBytes)
-            if (changeKind != ClassBytecodeAnalyzer.ExecutableChangeKind.CHANGED) {
+            val holderFieldMismatch = if (isComposableSingletonsHolder) {
+                ClassBytecodeAnalyzer.verifyComposableSingletonsPatch(
+                    previousRunningBytes = hiltPrevBytes,
+                    expectedCurrentBytes = hiltCurrentBytes,
+                    patchedBytes = hiltCurrentBytes,
+                    reinitClinit = false
+                )
+            } else {
+                null
+            }
+            if (changeKind != ClassBytecodeAnalyzer.ExecutableChangeKind.CHANGED && holderFieldMismatch == null) {
                 state.updatedBytesMap[className] = hiltCurrentBytes
                 if (changeKind == ClassBytecodeAnalyzer.ExecutableChangeKind.GROUP_KEYS_ONLY) {
                     runningGroupKeyBytesByClass.putIfAbsent(className, hiltPrevBytes)
@@ -1674,7 +1974,26 @@ class IncrementalDexCompiler(
         } else {
             ClassBytecodeAnalyzer.ComposeRememberDiff()
         }
-        val staticDiff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(runningKeyBaseline, effectiveCurrentBytes)
+        var staticDiff = ClassBytecodeAnalyzer.prepareStaticFieldUpdates(runningKeyBaseline, effectiveCurrentBytes)
+        if (isComposableSingletonsHolder) {
+            val mismatch = ClassBytecodeAnalyzer.verifyComposableSingletonsPatch(
+                previousRunningBytes = runningKeyBaseline,
+                expectedCurrentBytes = effectiveCurrentBytes,
+                patchedBytes = staticDiff.patchedClassBytes,
+                reinitClinit = staticDiff.reinitClinit
+            )
+            if (mismatch != null) {
+                verboseLogger?.log(
+                    "ComposableSingletons $className field ${mismatch.fieldName} mismatch " +
+                        "(expected=${mismatch.expected}, actual=${mismatch.actual}); " +
+                        "falling back to full <clinit> re-run"
+                )
+                staticDiff = staticDiff.copy(
+                    patchedClassBytes = effectiveCurrentBytes,
+                    reinitClinit = true
+                )
+            }
+        }
         val preD8Baseline = resolvePreD8BaselineMembers(modulePath, className, hiltPrevBytes)
         val preMergedBytes = if (preD8Baseline != null) {
             val merged = AdditiveClassMerger.mergeWithKnownStubs(staticDiff.patchedClassBytes, preD8Baseline)

@@ -639,13 +639,18 @@ class HotReloadSession(
         }
         val durationMs = System.currentTimeMillis() - startMs
 
+        // The redraw check runs after JVMTI has already applied the patch.
+        if (agentRes is AgentExecutionResult.Success ||
+            agentRes is AgentExecutionResult.Error && agentRes.code == "COMPOSE_NO_FRAME"
+        ) {
+            compiler.commitAppliedPatchesToDeviceStore()
+            if (!changes.isEmpty()) {
+                tracker.commitChanges(changes)
+                recordSessionModifiedFiles(changes)
+            }
+        }
         when (agentRes) {
             is AgentExecutionResult.Success -> {
-                compiler.commitAppliedPatchesToDeviceStore()
-                if (!changes.isEmpty()) {
-                    tracker.commitChanges(changes)
-                    recordSessionModifiedFiles(changes)
-                }
                 val timings = ReloadPhaseTimings(
                     compileMs = compileOutcome.compileMs,
                     dependentsMs = compileOutcome.dependentsMs,
@@ -751,7 +756,7 @@ class HotReloadSession(
     }
 
     private fun captureDeviceLogcatTimestamp(): String? = runCatching {
-        val raw = adbManager.runShell("date '+%m-%d %H:%M:%S.000'").getOrNull()?.trim().orEmpty()
+        val raw = adbManager.runShell("date '+%m-%d %H:%M:%S.%3N'").getOrNull()?.trim().orEmpty()
         raw.takeIf { logcatTimestampRegex.matches(it) }
     }.getOrNull()
 
