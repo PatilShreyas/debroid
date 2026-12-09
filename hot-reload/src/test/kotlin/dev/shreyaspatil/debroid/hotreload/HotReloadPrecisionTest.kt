@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import javax.tools.ToolProvider
 
 class HotReloadPrecisionTest {
@@ -578,6 +580,15 @@ class HotReloadPrecisionTest {
         assertEquals("INDY:newRow:()Ljava/lang/String;", target)
         assertTrue(updates.keys.intersect(baseline.keys).isEmpty())
         assertTrue(updates.keys.intersect(rejectedFields).isEmpty())
+
+        // D8 still needs the unchanged call sites to generate bridges used by running wrappers.
+        val d8Input = File(tempDir, "patched-$holderName.class").apply { writeBytes(patchedHolder) }
+        val disassembly = StringWriter()
+        val output = PrintWriter(disassembly)
+        val javap = java.util.spi.ToolProvider.findFirst("javap").orElseThrow()
+        assertEquals(0, javap.run(output, output, "-c", "-p", d8Input.absolutePath))
+        val callSites = Regex("""\d+:\s+invokedynamic\s""").findAll(disassembly.toString()).count()
+        assertEquals(baseline.size + 1, callSites)
 
         compiler.commitAppliedPatchesToDeviceStore()
         val afterApply = compiler.compileAndDex(changes, File(tempDir, "indy-applied")) as CompilationOutcome.Success

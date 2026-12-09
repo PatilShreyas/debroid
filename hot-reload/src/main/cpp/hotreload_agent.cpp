@@ -1179,70 +1179,6 @@ bool query_recomposer_work_state(
     return any_pending;
 }
 
-struct RecomposerFrameWatch {
-    jobject info;
-    jmethodID get_count;
-    jlong initial_count;
-};
-
-bool recovered_compositions_advanced(JNIEnv* env, const std::vector<RecomposerFrameWatch>& watches) {
-    for (const auto& watch : watches) {
-        if (!watch.info || !watch.get_count) return false;
-        jlong count = env->CallLongMethod(watch.info, watch.get_count);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            return false;
-        }
-        if (count <= watch.initial_count) return false;
-    }
-    return true;
-}
-
-std::string await_compose_recomposition_error(
-    JNIEnv* env,
-    jobject class_loader,
-    jmethodID load_class_mid,
-    const std::vector<std::string>& redefined_prefixes,
-    jlong initial_change_count,
-    const std::vector<RecomposerFrameWatch>& recovery_watches,
-    bool* out_frame_advanced
-) {
-    bool require_frame_advance = !recovery_watches.empty();
-    if (out_frame_advanced) *out_frame_advanced = !require_frame_advance;
-    bool saw_pending = false;
-    bool saw_change = false;
-    int max_attempts = require_frame_advance ? 40 : 16;
-    for (int attempt = 0; attempt < max_attempts; attempt++) {
-        usleep(15000); // 15ms per tick (~1 Choreographer frame)
-        std::string err = extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
-        if (!err.empty()) {
-            return err;
-        }
-        jlong current_change_count = 0;
-        bool has_pending = query_recomposer_work_state(env, class_loader, load_class_mid, &current_change_count);
-        if (has_pending) {
-            saw_pending = true;
-        }
-        bool advanced = require_frame_advance
-            ? recovered_compositions_advanced(env, recovery_watches)
-            : current_change_count > initial_change_count;
-        if (advanced) {
-            if (out_frame_advanced) *out_frame_advanced = true;
-            // Allow one extra frame tick after changeCount advances so SubcomposeLayout (LazyColumn) measure finishes.
-            if (saw_change && !has_pending) {
-                return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
-            }
-            saw_change = true;
-        } else if (!require_frame_advance && ((saw_pending && !has_pending) || (attempt >= 5 && !has_pending))) {
-            return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
-        }
-    }
-    if (require_frame_advance && out_frame_advanced && recovered_compositions_advanced(env, recovery_watches)) {
-        *out_frame_advanced = true;
-    }
-    return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
-}
-
 jobject get_recomposer_current_error(JNIEnv* env, jclass info_cls, jobject info_obj) {
     if (!info_cls || !info_obj) return nullptr;
     jmethodID cur_err_mid = env->GetMethodID(
@@ -1326,6 +1262,137 @@ jobject read_object_field(JNIEnv* env, jobject object, const char* name, const c
     return value;
 }
 
+struct RecomposerRecoveryWatch {
+    jobject info;
+    jobject prior_error;
+    jmethodID get_count;
+    jlong initial_count;
+    bool require_frame;
+};
+
+struct RecomposerRecoveryState {
+    std::string name;
+    int failed = 0;
+    bool pending = false;
+    bool has_error = false;
+    bool has_prior_error = false;
+    bool frame_advanced = false;
+};
+
+RecomposerRecoveryState read_recomposer_recovery(JNIEnv* env, const RecomposerRecoveryWatch& watch) {
+    RecomposerRecoveryState state;
+    if (!watch.info || env->PushLocalFrame(16) != JNI_OK) return state;
+    jclass info_cls = env->GetObjectClass(watch.info);
+    jmethodID get_state = optional_method(env, info_cls, "getState", "()Lkotlinx/coroutines/flow/Flow;");
+    jobject flow = get_state ? env->CallObjectMethod(watch.info, get_state) : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jclass flow_cls = flow ? env->GetObjectClass(flow) : nullptr;
+    jmethodID get_value = optional_method(env, flow_cls, "getValue", "()Ljava/lang/Object;");
+    jobject value = get_value ? env->CallObjectMethod(flow, get_value) : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jclass enum_cls = value ? env->GetObjectClass(value) : nullptr;
+    jmethodID get_name = optional_method(env, enum_cls, "name", "()Ljava/lang/String;");
+    jstring name = get_name ? static_cast<jstring>(env->CallObjectMethod(value, get_name)) : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    state.name = jstring_to_std_string(env, name);
+
+    jobject error = get_recomposer_current_error(env, info_cls, watch.info);
+    state.has_error = error != nullptr;
+    state.has_prior_error = error && env->IsSameObject(error, watch.prior_error);
+
+    jmethodID get_pending = optional_method(env, info_cls, "getHasPendingWork", "()Z");
+    jboolean pending = get_pending ? env->CallBooleanMethod(watch.info, get_pending) : JNI_FALSE;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    else state.pending = pending == JNI_TRUE;
+    if (watch.get_count) {
+        jlong count = env->CallLongMethod(watch.info, watch.get_count);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        else state.frame_advanced = count > watch.initial_count;
+    }
+
+    jobject recomposer = read_object_field(env, watch.info, "this$0", "Landroidx/compose/runtime/Recomposer;");
+    jobject lock = read_object_field(env, recomposer, "stateLock", "Ljava/lang/Object;");
+    if (lock && env->MonitorEnter(lock) == JNI_OK) {
+        jclass recomposer_cls = env->GetObjectClass(recomposer);
+        jclass list_cls = env->FindClass("java/util/List");
+        state.failed = query_failed_compositions_size(
+            env, recomposer_cls, recomposer, optional_method(env, list_cls, "size", "()I")
+        );
+        env->MonitorExit(lock);
+    }
+    env->PopLocalFrame(nullptr);
+    return state;
+}
+
+void log_recomposer_recovery(const char* phase, const RecomposerRecoveryState& state) {
+    LOGI("Compose recovery %s: state=%s error=%d failed=%d pending=%d frame_advanced=%d",
+         phase, state.name.empty() ? "unknown" : state.name.c_str(),
+         state.has_error, state.failed, state.pending, state.frame_advanced);
+}
+
+std::string await_compose_recomposition_error(
+    JNIEnv* env,
+    jobject class_loader,
+    jmethodID load_class_mid,
+    const std::vector<std::string>& redefined_prefixes,
+    jlong initial_change_count,
+    const std::vector<RecomposerRecoveryWatch>& recovery_watches,
+    bool* out_recovery_confirmed
+) {
+    const bool recovering = !recovery_watches.empty();
+    *out_recovery_confirmed = !recovering;
+    bool ready_last_tick = false;
+    bool saw_pending = false;
+    bool saw_change = false;
+    int max_attempts = recovering ? 40 : 16;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        usleep(15000); // Allow Choreographer to run outside Agent_OnAttach.
+        bool ready = true;
+        bool stale_error = false;
+        if (recovering) {
+            for (const auto& watch : recovery_watches) {
+                auto state = read_recomposer_recovery(env, watch);
+                stale_error |= state.has_prior_error;
+                // Synchronous setContent need not increment changeCount. If work remains
+                // queued after it, require evidence that ordinary frames are being processed.
+                bool active = state.name == "Idle" || state.name == "PendingWork";
+                ready &= active && !state.has_error && state.failed == 0 &&
+                         (state.frame_advanced || (!watch.require_frame && !state.pending));
+            }
+        }
+
+        if (!stale_error) {
+            std::string error = extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
+            if (!error.empty()) return error;
+        }
+
+        if (!recovering) {
+            jlong count = 0;
+            bool pending = query_recomposer_work_state(env, class_loader, load_class_mid, &count);
+            saw_pending |= pending;
+            bool advanced = count > initial_change_count;
+            if (!pending && (advanced ? saw_change : saw_pending || attempt >= 5)) {
+                return extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
+            }
+            saw_change |= advanced;
+            continue;
+        }
+
+        // Give SubcomposeLayout another frame to run measurement after recovery.
+        if ((ready && ready_last_tick) || attempt == max_attempts - 1) {
+            *out_recovery_confirmed = ready;
+            for (const auto& watch : recovery_watches) {
+                log_recomposer_recovery(ready ? "confirmed" : "timed out", read_recomposer_recovery(env, watch));
+            }
+            break;
+        }
+        ready_last_tick = ready;
+    }
+    return recovering
+        ? ""
+        : extract_compose_recomposer_error(env, class_loader, load_class_mid, redefined_prefixes);
+}
+
 jobject find_composition_root(JNIEnv* env, jobject composition) {
     jobject current = env->NewLocalRef(composition);
     while (current) {
@@ -1361,15 +1428,63 @@ bool contains_composition(JNIEnv* env, const std::vector<jobject>& compositions,
 
 constexpr const char* RECOMPOSER_ERROR_STATE = "()Landroidx/compose/runtime/Recomposer$RecomposerErrorState;";
 
-bool clear_recomposer_error_state(JNIEnv* env, jobject info, jmethodID reset) {
-    if (!info || !reset) return false;
-    jobject previous = env->CallObjectMethod(info, reset);
+void resume_recomposer_work(
+    JNIEnv* env, jobject class_loader, jmethodID load_class_mid, jobject continuation
+) {
+    jclass cls = env->GetObjectClass(continuation);
+    jmethodID try_resume = optional_method(
+        env, cls, "tryResume", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+    );
+    jmethodID complete_resume = optional_method(env, cls, "completeResume", "(Ljava/lang/Object;)V");
+    if (!try_resume || !complete_resume) return;
+    jclass unit_cls = load_app_class(env, class_loader, load_class_mid, "kotlin.Unit");
+    jfieldID instance = unit_cls ? env->GetStaticFieldID(unit_cls, "INSTANCE", "Lkotlin/Unit;") : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jobject unit = instance ? env->GetStaticObjectField(unit_cls, instance) : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (!unit) return;
+
+    // Newer Compose already resumes the continuation. Claim it atomically if still suspended.
+    jobject token = env->CallObjectMethod(continuation, try_resume, unit, nullptr);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        return false;
+    } else if (token) {
+        env->CallVoidMethod(continuation, complete_resume, token);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else {
+            LOGI("Resumed suspended Compose work after clearing a runtime error");
+        }
     }
-    env->DeleteLocalRef(previous);
-    return true;
+}
+
+bool clear_recomposer_error_state(
+    JNIEnv* env, jobject class_loader, jmethodID load_class_mid,
+    jobject recomposer, jobject info, jmethodID reset
+) {
+    if (!info || !reset || env->PushLocalFrame(12) != JNI_OK) return false;
+    jobject lock = read_object_field(env, recomposer, "stateLock", "Ljava/lang/Object;");
+    constexpr const char* continuation_type = "Lkotlinx/coroutines/CancellableContinuation;";
+    jobject before = nullptr;
+    if (lock && env->MonitorEnter(lock) == JNI_OK) {
+        before = read_object_field(env, recomposer, "workContinuation", continuation_type);
+        env->MonitorExit(lock);
+    }
+    jobject previous = env->CallObjectMethod(info, reset);
+    bool reset_succeeded = !env->ExceptionCheck();
+    if (!reset_succeeded) env->ExceptionClear();
+
+    // Older Compose loses the continuation returned by deriveStateLocked() when resetErrorState()
+    // finds work queued during the error. Preserve the runner and let it process that work.
+    if (reset_succeeded && previous && before && env->MonitorEnter(lock) == JNI_OK) {
+        jobject after = read_object_field(env, recomposer, "workContinuation", continuation_type);
+        env->MonitorExit(lock);
+        if (!env->IsSameObject(before, after)) {
+            resume_recomposer_work(env, class_loader, load_class_mid, before);
+        }
+    }
+    env->PopLocalFrame(nullptr);
+    return reset_succeeded;
 }
 
 struct RootRecovery {
@@ -1473,7 +1588,8 @@ RootRecovery rebuild_failed_roots(
 
     jobject current_error = get_recomposer_current_error(env, info_cls, info);
     bool new_error = current_error && !env->IsSameObject(prior_error, current_error);
-    if (!holders.empty() && !new_error && clear_recomposer_error_state(env, info, reset_error)) {
+    if (!holders.empty() && !new_error &&
+        clear_recomposer_error_state(env, class_loader, load_class_mid, recomposer, info, reset_error)) {
         // Roots cleared above will run below. Their old failed children must be recreated
         // through the new tree instead of being retried against an obsolete parent scope.
         if (failed_count > 0 && env->MonitorEnter(lock) == JNI_OK) {
@@ -1600,7 +1716,7 @@ bool trigger_compose_hot_reload(
     jlong* out_initial_change_count,
     int* out_recomposed_count,
     int* out_state_reset_count,
-    std::vector<RecomposerFrameWatch>& recovery_watches
+    std::vector<RecomposerRecoveryWatch>& recovery_watches
 ) {
     bool triggered = false;
     int recomposed_count = 0;
@@ -1823,7 +1939,9 @@ bool trigger_compose_hot_reload(
                         ? optional_method(env, info_cls, "resetErrorState", RECOMPOSER_ERROR_STATE)
                         : nullptr;
                     if (recovery.recomposed_count == 0 && !retry_produced_new_error &&
-                        clear_recomposer_error_state(env, info_obj, reset_mid)) {
+                        clear_recomposer_error_state(
+                            env, class_loader, load_class_mid, recomposer_obj, info_obj, reset_mid
+                        )) {
                         if (retry_mid && recomposer_obj) {
                             int remaining = query_failed_compositions_size(
                                 env, recomposer_cls, recomposer_obj, size_mid
@@ -1846,10 +1964,6 @@ bool trigger_compose_hot_reload(
                             }
                         }
                     }
-                    if (prior_err_obj) {
-                        env->DeleteLocalRef(prior_err_obj);
-                    }
-
                     // Subcompositions can still need invalidation after a synchronous root rebuild.
                     int invalidated_for_recomposer = 0;
                     if (recomposer_obj && !retry_produced_new_error) {
@@ -1926,18 +2040,24 @@ bool trigger_compose_hot_reload(
                     // asynchronous case, only the affected recomposer can confirm its own progress.
                     int completed_synchronously = recovery.recomposed_count + retried_count;
                     recomposed_count += std::max(invalidated_for_recomposer, completed_synchronously);
-                    if (this_recomposer_had_error && completed_synchronously == 0 && !retry_produced_new_error) {
+                    if (this_recomposer_had_error && !retry_produced_new_error) {
                         jmethodID get_count = optional_method(env, info_cls, "getChangeCount", "()J");
                         jlong initial_count = get_count ? env->CallLongMethod(info_obj, get_count) : 0;
                         if (env->ExceptionCheck()) {
                             env->ExceptionClear();
                             get_count = nullptr;
                         }
-                        jobject global_info = get_count ? env->NewGlobalRef(info_obj) : nullptr;
+                        jobject global_info = env->NewGlobalRef(info_obj);
                         if (env->ExceptionCheck()) env->ExceptionClear();
-                        recovery_watches.push_back({global_info, get_count, initial_count});
+                        jobject global_error = env->NewGlobalRef(prior_err_obj);
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                        recovery_watches.push_back({
+                            global_info, global_error, get_count, initial_count, completed_synchronously == 0
+                        });
+                        log_recomposer_recovery("scheduled", read_recomposer_recovery(env, recovery_watches.back()));
                     }
 
+                    env->DeleteLocalRef(prior_err_obj);
                     if (info_cls) env->DeleteLocalRef(info_cls);
                     if (recomposer_obj) env->DeleteLocalRef(recomposer_obj);
                     env->DeleteLocalRef(info_obj);
@@ -2991,7 +3111,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
     jlong initial_change_count = 0;
     int recomposed_count = 0;
     int state_reset_count = 0;
-    std::vector<RecomposerFrameWatch> recovery_watches;
+    std::vector<RecomposerRecoveryWatch> recovery_watches;
 
     if (activity_or_view_edited && trigger_activity_recreate(env, activity_thread_cls)) {
         ui_mode = "ACTIVITY_RECREATE";
@@ -3056,7 +3176,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
                      recovery_watches = std::move(recovery_watches), result_path, base_result]() {
             JNIEnv* thread_env = nullptr;
             std::string async_error;
-            bool frame_advanced = false;
+            bool recovery_confirmed = false;
             if (vm->AttachCurrentThreadAsDaemon(&thread_env, nullptr) == JNI_OK && thread_env != nullptr) {
                 async_error = await_compose_recomposition_error(
                     thread_env,
@@ -3065,13 +3185,14 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
                     redefined_prefixes,
                     initial_change_count,
                     recovery_watches,
-                    &frame_advanced
+                    &recovery_confirmed
                 );
                 if (!async_error.empty()) {
                     LOGE("Captured Compose recomposition error: %s", async_error.c_str());
                 }
                 for (const auto& watch : recovery_watches) {
                     thread_env->DeleteGlobalRef(watch.info);
+                    thread_env->DeleteGlobalRef(watch.prior_error);
                 }
                 if (global_class_loader) {
                     thread_env->DeleteGlobalRef(global_class_loader);
@@ -3081,10 +3202,11 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
             std::string final_content = base_result;
             if (!async_error.empty()) {
                 final_content += "runtime_error=" + async_error + "\n";
-            } else if (!recovery_watches.empty() && !frame_advanced) {
-                LOGE("Recomposer did not advance changeCount after prior error");
+            } else if (!recovery_watches.empty() && !recovery_confirmed) {
+                LOGE("Recomposer did not resume normal frame processing after prior error");
                 final_content =
-                    "status=ERROR code=COMPOSE_NO_FRAME msg=Recomposer_did_not_redraw_after_prior_error\n";
+                    "status=ERROR code=COMPOSE_NO_FRAME "
+                    "msg=Compose_recovery_unconfirmed._Relaunch_the_app_if_input_remains_paused.\n";
             }
             write_result(result_path, final_content);
         }).detach();
@@ -3093,6 +3215,7 @@ Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
 
     for (const auto& watch : recovery_watches) {
         env->DeleteGlobalRef(watch.info);
+        env->DeleteGlobalRef(watch.prior_error);
     }
     if (class_loader) env->DeleteLocalRef(class_loader);
     if (!runtime_error.empty()) {

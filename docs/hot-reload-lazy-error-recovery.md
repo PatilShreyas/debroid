@@ -3,13 +3,14 @@
 Recreating lazy scopes through Compose fixed the dead buttons after adding a `LazyColumn` item: the dialog opens
 after the add, after a literal change inside the item, and after removing it. Every earlier save type still passes.
 
-One case still breaks the screen. If code inside a lazy item throws and the next save fixes it, every button on the
-screen that changes state stops working. The terminal reports the throw and the fix as recovered and reloaded, and
-the item's own text updates, so nothing looks wrong until something is tapped.
+On `5c08c31`, fixing an exception thrown inside a lazy item could leave every state-changing button unresponsive.
+The terminal reported the throw and the fix as recovered and reloaded, and the item's own text updated. Tapping
+a button exposed the freeze.
 
 This page gives the evidence, what the agent does on that path, what to log to pin the cause down, and how to test
 it. It was measured on `5c08c31`.
 
+- [Confirmed failure mode](#confirmed-failure-mode)
 - [The numbers](#the-numbers)
 - [What the agent does on this path](#what-the-agent-does-on-this-path)
 - [1. Log the recomposer's state after recovery](#1-log-the-recomposers-state-after-recovery)
@@ -19,6 +20,20 @@ it. It was measured on `5c08c31`.
 - [How to verify](#how-to-verify)
 
 ---
+
+## Confirmed failure mode
+
+The four-module composite sample reproduced the freeze on Compose Runtime 1.10.0-alpha04 when recovery
+queued work before the failed root was restored. For a deterministic test, use two `ComposeView` roots on the same
+window recomposer. In the primary root, register a `DisposableEffect` whose `onDispose` invalidates a
+`RecomposeScope` captured with `currentRecomposeScope` in the sibling root. Then run the lazy-item throw and fix
+below. The invalidation queues work while Compose is handling the error.
+
+In this runtime, `resetErrorState()` can take the continuation that wakes the frame loop and leave it suspended.
+The root redraws synchronously, but pending work stays queued and a row button cannot open its dialog. The agent
+now resumes that continuation if Compose left it suspended and checks the affected recomposer before reporting a
+successful reload. Use the Android CLI to capture the fixed frame first, then exercise both row buttons and
+verify that a subsequent app-bar edit appears.
 
 ## The numbers
 
@@ -57,7 +72,7 @@ composition and its error, and stops scheduling ordinary frames until hot reload
 
 ## What the agent does on this path
 
-The fix save logged:
+On `5c08c31`, the fix save logged:
 
 ```
 Reset 1 failed Compose root(s), recomposed 1
@@ -149,3 +164,5 @@ Fresh install, one watcher, a `LazyColumn` screen with buttons that change the s
 | 8 | Make the top app bar throw, fix it, tap the button | dialog opens |
 
 Then rerun the table in the lazy-list guide and the saves from the earlier guides, tapping a button after each one.
+With the fixed row still in the source, scroll to the footer and change its text. Verify the footer updates with
+`redefined=1`, then scroll back and verify the top row still renders before removing it.

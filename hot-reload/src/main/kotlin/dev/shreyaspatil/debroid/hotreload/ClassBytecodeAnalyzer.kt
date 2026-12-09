@@ -2155,6 +2155,7 @@ internal object ClassBytecodeAnalyzer {
         val endPc: Int,
         val putstaticPc: Int,
         val hasInternalBranches: Boolean,
+        val hasInvokeDynamic: Boolean,
         val storedLocals: Set<Int>,
         val loadedLocals: Set<Int>,
         val signature: String
@@ -2222,6 +2223,7 @@ internal object ClassBytecodeAnalyzer {
                             endPc = endPc,
                             putstaticPc = insn.pc,
                             hasInternalBranches = hasBranches,
+                            hasInvokeDynamic = segInsns.any { it.opcode == 0xBA },
                             storedLocals = stored,
                             loadedLocals = loaded,
                             signature = sigBuilder.toString()
@@ -2250,7 +2252,11 @@ internal object ClassBytecodeAnalyzer {
                 .filter { it.startPc > seg.startPc }
                 .any { later -> seg.storedLocals.any { it in later.loadedLocals } }
 
-            if (!laterChangedLoadsSharedLocal && !seg.hasInternalBranches && !clinit.hasStackMapTable) {
+            // Keep lambda call sites visible to D8. An existing synthetic can still call the
+            // bridge D8 generates for a skipped initializer, so discard the value via pop instead.
+            val canSkipInitializer = !seg.hasInvokeDynamic && !laterChangedLoadsSharedLocal &&
+                !seg.hasInternalBranches && !clinit.hasStackMapTable
+            if (canSkipInitializer) {
                 for (pc in seg.startPc..<seg.endPc) {
                     cloned[base + pc] = 0x00 // nop
                 }
