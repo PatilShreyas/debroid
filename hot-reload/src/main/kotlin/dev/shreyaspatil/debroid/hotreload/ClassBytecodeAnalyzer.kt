@@ -833,6 +833,25 @@ internal object ClassBytecodeAnalyzer {
         }
     }
 
+    /**
+     * Returns true when a renamable anonymous/lambda/`$$inlined$` class cannot be redefined
+     * in place safely (hierarchy change, added/removed/retyped captured fields, or changed
+     * `<init>` constructor signatures) and should instead be emitted under a fresh `$hr<n>` name.
+     */
+    fun hasRenamableSchemaChange(previousBytes: ByteArray, currentBytes: ByteArray): Boolean {
+        if (hasClassHierarchyChange(previousBytes, currentBytes)) return true
+        val prev = runCatching { parseDetailedClass(previousBytes) }.getOrNull() ?: return false
+        val curr = runCatching { parseDetailedClass(currentBytes) }.getOrNull() ?: return false
+
+        val prevFields = prev.fields.map { Triple(it.name, it.descriptor, it.accessFlags and ACC_STATIC) }.toSet()
+        val currFields = curr.fields.map { Triple(it.name, it.descriptor, it.accessFlags and ACC_STATIC) }.toSet()
+        if (prevFields != currFields) return true
+
+        val prevInits = prev.methods.filter { it.name == "<init>" }.map { it.descriptor }.toSet()
+        val currInits = curr.methods.filter { it.name == "<init>" }.map { it.descriptor }.toSet()
+        return prevInits != currInits
+    }
+
     fun detectUnsupportedRedefinitionReason(
         previousBytes: ByteArray?,
         currentBytes: ByteArray,

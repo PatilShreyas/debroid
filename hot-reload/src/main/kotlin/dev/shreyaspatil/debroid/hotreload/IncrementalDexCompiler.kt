@@ -1565,7 +1565,7 @@ class IncrementalDexCompiler(
                     }
 
                     val provisionalBytes = ClassBytecodeAnalyzer.remapInternalClassNames(rawBytes, activeRenames)
-                    if (ClassBytecodeAnalyzer.hasClassHierarchyChange(prevLoadedBytes, provisionalBytes)) {
+                    if (ClassBytecodeAnalyzer.hasRenamableSchemaChange(prevLoadedBytes, provisionalBytes)) {
                         val renamedInternal = "${diskInternal}\$hr${++classRenameCounter}"
                         activeRenames[diskInternal] = renamedInternal
                         newlyRenamedClasses[diskInternal] = renamedInternal

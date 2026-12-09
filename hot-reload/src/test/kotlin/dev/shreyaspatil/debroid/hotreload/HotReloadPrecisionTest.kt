@@ -822,6 +822,198 @@ class HotReloadPrecisionTest {
         assertTrue("com.example.DialogListKt" in classes3)
     }
 
+    @Test
+    fun `inlined lambda gaining captured field and init param is renamed to hr class`() {
+        val root = File(tempDir, "inlined-capture-proj").apply { mkdirs() }
+        val uiDir = File(root, "core/ui").apply { mkdirs() }
+        val srcFile = File(uiDir, "src/main/kotlin/com/example/NewsFeed.kt").apply {
+            parentFile.mkdirs()
+            writeText("package com.example\n")
+        }
+        val clsDir = File(uiDir, "build/tmp/kotlin-classes/debug/com/example").apply { mkdirs() }
+        val uiMod = GradleModule(":core:ui", uiDir, ModuleType.ANDROID_LIBRARY)
+
+        val inlinedName = "com/example/NewsFeedKt\$newsFeed\$\$inlined\$items\$default\$4"
+        val inlinedFile = File(clsDir, "NewsFeedKt\$newsFeed\$\$inlined\$items\$default\$4.class")
+
+        // Baseline: inlined lambda capturing 1 field ($items) with 1-arg <init>
+        val baselineBytes = buildInlinedCaptureLambda(
+            internalName = inlinedName,
+            extraCompactField = false,
+            bodyTag = "v1"
+        )
+        inlinedFile.writeBytes(baselineBytes)
+
+        var pass = 0
+        val runner = object : CommandRunner {
+            override fun runCommand(command: List<String>, timeoutSeconds: Long): Result<String> {
+                if (command.first() == "/mock/d8") {
+                    val outDir = File(command[command.indexOf("--output") + 1]).apply { mkdirs() }
+                    for (arg in command.filter { it.endsWith(".class") }) {
+                        val fileName = File(arg).name.removeSuffix(".class").replace(Regex("^\\d+_"), "")
+                        File(outDir, "com/example/$fileName.dex").apply {
+                            parentFile.mkdirs()
+                            writeBytes(byteArrayOf(0x64, 0x65, 0x78))
+                        }
+                    }
+                    return Result.success("")
+                }
+                pass++
+                val bump = pass * 5_000L
+                when (pass) {
+                    1 -> {
+                        // Pass 1: Add captured boolean $isCompact$inlined + 2-arg <init>
+                        inlinedFile.writeBytes(
+                            buildInlinedCaptureLambda(
+                                internalName = inlinedName,
+                                extraCompactField = true,
+                                bodyTag = "v2"
+                            )
+                        )
+                        inlinedFile.setLastModified(inlinedFile.lastModified() + bump)
+                    }
+                    2 -> {
+                        // Pass 2: Body-only edit (same captured fields & <init>) -> must redefine $hr1 in place!
+                        inlinedFile.writeBytes(
+                            buildInlinedCaptureLambda(
+                                internalName = inlinedName,
+                                extraCompactField = true,
+                                bodyTag = "v3"
+                            )
+                        )
+                        inlinedFile.setLastModified(inlinedFile.lastModified() + bump)
+                    }
+                }
+                return Result.success("BUILD SUCCESSFUL")
+            }
+        }
+
+        val compiler = IncrementalDexCompiler(
+            projectRoot = root,
+            variant = "debug",
+            commandRunner = runner,
+            d8PathProvider = { "/mock/d8" }
+        )
+        compiler.snapshotModuleClasses(listOf(uiMod))
+
+        // Pass 1: Captured field + <init> change -> renamed to ...$hr1 (added class, avoiding JVMTI_ERROR_62!)
+        val res1 = compiler.compileAndDex(mapOf(uiMod to listOf(srcFile)), File(tempDir, "ic_st1"))
+        assertTrue(res1 is CompilationOutcome.Success)
+        val classes1 = (res1 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertEquals(listOf("com.example.NewsFeedKt\$newsFeed\$\$inlined\$items\$default\$4\$hr1"), classes1)
+
+        // Pass 2: Body-only edit -> redefines the existing ...$hr1 class in place (no $hr2!)
+        compiler.commitAppliedPatchesToDeviceStore()
+        val res2 = compiler.compileAndDex(mapOf(uiMod to listOf(srcFile)), File(tempDir, "ic_st2"))
+        assertTrue(res2 is CompilationOutcome.Success)
+        val classes2 = (res2 as CompilationOutcome.Success).classPayloads.map { it.className }
+        assertEquals(listOf("com.example.NewsFeedKt\$newsFeed\$\$inlined\$items\$default\$4\$hr1"), classes2)
+    }
+
+    private fun buildInlinedCaptureLambda(
+        internalName: String,
+        extraCompactField: Boolean,
+        bodyTag: String
+    ): ByteArray {
+        val cpEntries = mutableListOf<ByteArray>()
+        val utf8Map = LinkedHashMap<String, Int>()
+        val classMap = LinkedHashMap<String, Int>()
+
+        fun addCp(bytes: ByteArray): Int {
+            cpEntries.add(bytes)
+            return cpEntries.size
+        }
+        fun u2Bytes(v: Int) = byteArrayOf(((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        fun utf8(s: String): Int = utf8Map.getOrPut(s) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            addCp(byteArrayOf(1) + u2Bytes(b.size) + b)
+        }
+        fun cls(internal: String): Int = classMap.getOrPut(internal) {
+            addCp(byteArrayOf(7) + u2Bytes(utf8(internal)))
+        }
+        fun strConst(s: String): Int = addCp(byteArrayOf(8) + u2Bytes(utf8(s)))
+
+        val thisCls = cls(internalName)
+        val superCls = cls("kotlin/jvm/internal/Lambda")
+        val codeUtf8 = utf8("Code")
+        val initUtf8 = utf8("<init>")
+        val initDescUtf8 = utf8(if (extraCompactField) "(Ljava/util/List;Z)V" else "(Ljava/util/List;)V")
+        val invokeUtf8 = utf8("invoke")
+        val invokeDescUtf8 = utf8("()Ljava/lang/String;")
+        val itemsNameUtf8 = utf8("\$items")
+        val itemsDescUtf8 = utf8("Ljava/util/List;")
+        val compactNameUtf8 = if (extraCompactField) utf8("\$isCompact\$inlined") else 0
+        val compactDescUtf8 = if (extraCompactField) utf8("Z") else 0
+        val tagConstIdx = strConst(bodyTag)
+
+        val out = ByteArrayOutputStream()
+        fun u2(v: Int) {
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun u4(v: Int) {
+            out.write((v ushr 24) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+
+        u4(0xCAFEBABE.toInt())
+        u2(0)
+        u2(52)
+        u2(cpEntries.size + 1)
+        cpEntries.forEach { out.write(it) }
+
+        u2(0x0031) // public final super
+        u2(thisCls)
+        u2(superCls)
+        u2(0)
+
+        u2(if (extraCompactField) 2 else 1)
+        u2(0x0012) // private final $items
+        u2(itemsNameUtf8)
+        u2(itemsDescUtf8)
+        u2(0)
+        if (extraCompactField) {
+            u2(0x0012) // private final $isCompact$inlined
+            u2(compactNameUtf8)
+            u2(compactDescUtf8)
+            u2(0)
+        }
+
+        u2(2) // <init> + invoke
+        val initCode = byteArrayOf(0xB1.toByte())
+        u2(0x0001)
+        u2(initUtf8)
+        u2(initDescUtf8)
+        u2(1)
+        u2(codeUtf8)
+        u4(12 + initCode.size)
+        u2(1)
+        u2(3)
+        u4(initCode.size)
+        out.write(initCode)
+        u2(0)
+        u2(0)
+
+        val invokeCode = byteArrayOf(0x12, tagConstIdx.toByte(), 0xB0.toByte())
+        u2(0x0011)
+        u2(invokeUtf8)
+        u2(invokeDescUtf8)
+        u2(1)
+        u2(codeUtf8)
+        u4(12 + invokeCode.size)
+        u2(1)
+        u2(1)
+        u4(invokeCode.size)
+        out.write(invokeCode)
+        u2(0)
+        u2(0)
+
+        u2(0)
+        return out.toByteArray()
+    }
+
     private fun buildSynthClassDex(
         typeDesc: String,
         returnConst: Int,
