@@ -12,6 +12,7 @@ it. It was measured on `5c08c31`, and again on `586af48`, where the large app st
 
 - [Confirmed failure mode](#confirmed-failure-mode)
 - [Still failing on 586af48](#still-failing-on-586af48)
+- [Parent state observations](#parent-state-observations)
 - [The numbers](#the-numbers)
 - [What the agent does on this path](#what-the-agent-does-on-this-path)
 - [1. Log the recomposer's state after recovery](#1-log-the-recomposers-state-after-recovery)
@@ -77,6 +78,20 @@ What to change:
 - If the root isn't tracked, re-register it through Compose's own path, for example by recomposing it the way the
   app-bar recovery does, rather than editing the recomposer's lists by hand.
 - Put the counter test in the suite. It tells "root not reacting" apart from "nothing reacts" in one tap.
+
+## Parent state observations
+
+The four-module sample on Compose Runtime 1.10.6 reproduced the split by moving the screen directly into the root
+composition and removing the Scaffold content subcomposition from the fixture. After a lazy-item exception and
+fix, the local item counter advanced and both root-owned dialogs stayed closed. The root still recomposed when
+explicitly invalidated, and its composer reported `childrenComposing=1` even after the recomposer returned to
+`Idle`.
+
+On affected Compose versions, aborting a subcomposition can skip the call that tells its parent the child has
+finished. The parent then ignores state reads, including reads during the synchronous rebuild. Debroid balances
+the outstanding calls through Compose before rebuilding the root. Confirmation checks that rebuilt roots are
+registered and that they finish handling their own invalidations. If recovery stalls, the watcher reports
+`COMPOSE_NO_FRAME`. [AndroidX abort-path fix](https://android.googlesource.com/platform/frameworks/support/+/bc5b6353f976d5221dac01ee6efdea5834d796a2)
 
 ## The numbers
 
