@@ -219,10 +219,10 @@ class HotReloadReliabilityTest {
     }
 
     @Test
-    fun `ClassBytecodeAnalyzer resets composable group when LazyListScope builder lambda changes`() {
+    fun `ClassBytecodeAnalyzer resets the running group when a LazyListScope builder changes`() {
         val v1 = buildComposableWithLazyListBuilder(groupKey = 4242, builderReturnConst = 1)
         val v1Same = buildComposableWithLazyListBuilder(groupKey = 4242, builderReturnConst = 1)
-        val v2ChangedLazy = buildComposableWithLazyListBuilder(groupKey = 4242, builderReturnConst = 2)
+        val v2ChangedLazy = buildComposableWithLazyListBuilder(groupKey = 4321, builderReturnConst = 2)
 
         val unchanged = ClassBytecodeAnalyzer.analyzeComposeRememberChanges(v1, v1Same)
         assertTrue(unchanged.resetScopeKeys.isEmpty())

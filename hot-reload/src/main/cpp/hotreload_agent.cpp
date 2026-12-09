@@ -605,27 +605,13 @@ jint resolve_anchor_group_index(
     return idx;
 }
 
-bool is_preserved_scope_slot(
-    JNIEnv* env,
-    jobject elem,
-    jobject empty_slot_obj,
-    jclass state_cls,
-    jclass remember_obs_cls,
-    jclass remember_holder_cls,
-    jclass recompose_scope_cls,
-    jclass comp_local_map_cls
-) {
-    if (!elem) return true;
-    if (empty_slot_obj && env->IsSameObject(elem, empty_slot_obj)) return true;
-    if (state_cls && env->IsInstanceOf(elem, state_cls)) return true;
-    if (remember_obs_cls && env->IsInstanceOf(elem, remember_obs_cls)) return true;
-    if (remember_holder_cls && env->IsInstanceOf(elem, remember_holder_cls)) return true;
-    if (recompose_scope_cls && env->IsInstanceOf(elem, recompose_scope_cls)) return true;
-    if (comp_local_map_cls && env->IsInstanceOf(elem, comp_local_map_cls)) return true;
-    return false;
-}
+struct CompositionRefresh {
+    bool matched = false;
+    int reset_groups = 0;
+    int cleared_lambdas = 0;
+};
 
-int clear_stale_lambda_slots(
+CompositionRefresh refresh_composition_slots(
     JNIEnv* env,
     jobject class_loader,
     jmethodID load_class_mid,
@@ -641,14 +627,10 @@ int clear_stale_lambda_slots(
     const std::vector<jint>& reset_scope_keys,
     const std::vector<std::string>& reset_scope_classes,
     const std::vector<jint>& changed_scope_keys,
-    const std::vector<std::string>& invalidate_all_scope_classes,
-    bool allow_fallback,
-    bool* out_comp_matched,
-    int* out_state_reset_count
+    const std::vector<std::string>& invalidate_all_scope_classes
 ) {
-    if (out_comp_matched) *out_comp_matched = false;
-    if (out_state_reset_count) *out_state_reset_count = 0;
-    if (!comp || !comp_cls || !empty_slot_obj) return 0;
+    CompositionRefresh result;
+    if (!comp || !comp_cls) return result;
 
     jfieldID slot_table_fid = env->GetFieldID(comp_cls, "slotTable", "Landroidx/compose/runtime/SlotTable;");
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -656,12 +638,12 @@ int clear_stale_lambda_slots(
         slot_table_fid = env->GetFieldID(comp_cls, "slotStorage", "Landroidx/compose/runtime/SlotStorage;");
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
-    if (!slot_table_fid) return 0;
+    if (!slot_table_fid) return result;
 
     jobject slot_table = env->GetObjectField(comp, slot_table_fid);
     if (env->ExceptionCheck() || !slot_table) {
         env->ExceptionClear();
-        return 0;
+        return result;
     }
 
     jclass st_cls = env->GetObjectClass(slot_table);
@@ -749,20 +731,19 @@ int clear_stale_lambda_slots(
     }
     jint* g_ptr = groups_arr ? env->GetIntArrayElements(groups_arr, nullptr) : nullptr;
 
-    std::vector<jint> matched_scope_groups;
-    std::vector<jint> reset_remember_scope_groups;
-    std::vector<jint> all_app_scope_groups;
-    std::vector<jint> all_restart_scope_groups;
-    std::vector<std::pair<jint, jsize>> scope_slot_indices;
-    std::vector<jsize> matched_lambda_slots;
-    std::vector<jsize> all_app_lambda_slots;
+    bool has_fine_grained = !changed_scope_keys.empty() || !invalidate_all_scope_classes.empty();
+    std::vector<jint> mounted_reset_keys = reset_scope_keys;
+    std::vector<jint> changed_scope_groups;
+    // For raw Kotlin lambdas, a class match alone can come from an unchanged sibling
+    // in a redefined singleton holder. Use the enclosing scope if we have a finer diff.
+    std::vector<std::pair<jsize, bool>> cached_lambda_slots;
 
     if (slots) {
         jsize len = env->GetArrayLength(slots);
         if (slots_size <= 0 || slots_size > len) {
             slots_size = len;
         }
-        for (jsize k = 0; k < len; k++) {
+        for (jsize k = 0; k < slots_size; k++) {
             jobject elem = env->GetObjectArrayElement(slots, k);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
@@ -794,11 +775,6 @@ int clear_stale_lambda_slots(
                         }
                     }
                 }
-                if (g_idx >= 0) {
-                    all_restart_scope_groups.push_back(g_idx);
-                    scope_slot_indices.push_back({g_idx, k});
-                }
-
                 jobject blk = env->GetObjectField(elem, scope_block_fid);
                 if (env->ExceptionCheck()) {
                     env->ExceptionClear();
@@ -808,7 +784,6 @@ int clear_stale_lambda_slots(
                 if (blk && g_idx >= 0 && inspect_app_cached_lambda(
                         env, blk, class_cls, get_name_mid, composable_lambda_cls, block_fid, kotlin_func_cls,
                         redefined_prefixes, &matches_redefined)) {
-                    bool has_fine_grained = !changed_scope_keys.empty() || !invalidate_all_scope_classes.empty();
                     bool matches_unscoped_class = false;
                     if (!invalidate_all_scope_classes.empty()) {
                         inspect_app_cached_lambda(
@@ -838,15 +813,14 @@ int clear_stale_lambda_slots(
                             env->ExceptionClear();
                         }
                     }
-                    all_app_scope_groups.push_back(g_idx);
                     bool scope_changed = has_fine_grained
                         ? (matches_unscoped_class || matches_changed_lkey)
                         : matches_redefined;
-                    if (scope_changed || matches_reset) {
-                        matched_scope_groups.push_back(g_idx);
-                    }
-                    if (matches_reset) {
-                        reset_remember_scope_groups.push_back(g_idx);
+                    if (scope_changed) changed_scope_groups.push_back(g_idx);
+                    result.matched = result.matched || scope_changed || matches_reset;
+                    if (matches_reset && g_ptr && g_idx < groups_size) {
+                        jint key = g_ptr[g_idx * 5];
+                        if (!contains_int(mounted_reset_keys, key)) mounted_reset_keys.push_back(key);
                     }
                 }
                 if (blk) env->DeleteLocalRef(blk);
@@ -854,10 +828,31 @@ int clear_stale_lambda_slots(
                 bool matches_redefined = false;
                 if (inspect_app_cached_lambda(
                         env, elem, class_cls, get_name_mid, composable_lambda_cls, block_fid,
-                        kotlin_func_cls, redefined_prefixes, &matches_redefined)) {
-                    all_app_lambda_slots.push_back(k);
-                    if (matches_redefined) {
-                        matched_lambda_slots.push_back(k);
+                        kotlin_func_cls, redefined_prefixes, &matches_redefined) && matches_redefined) {
+                    // A framework subcomposition may only expose a cached app lambda, with
+                    // no matching restart key. Recompose it, and clear only identified caches.
+                    result.matched = true;
+                    bool matches_unscoped_class = false;
+                    if (!invalidate_all_scope_classes.empty()) {
+                        inspect_app_cached_lambda(
+                            env, elem, class_cls, get_name_mid, composable_lambda_cls, block_fid, kotlin_func_cls,
+                            invalidate_all_scope_classes, &matches_unscoped_class
+                        );
+                    }
+                    bool known_key = lambda_key_fid && env->IsInstanceOf(elem, composable_lambda_cls);
+                    bool matches_key = false;
+                    if (known_key) {
+                        jint key = env->GetIntField(elem, lambda_key_fid);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            known_key = false;
+                        } else {
+                            matches_key = contains_int(changed_scope_keys, key);
+                        }
+                    }
+                    bool exact_match = !has_fine_grained || matches_unscoped_class || matches_key;
+                    if (exact_match || !known_key) {
+                        cached_lambda_slots.emplace_back(k, exact_match);
                     }
                 }
             }
@@ -865,217 +860,91 @@ int clear_stale_lambda_slots(
         }
     }
 
-    if (g_ptr && (!reset_scope_keys.empty() || !changed_scope_keys.empty())) {
-        for (jint scope_g : all_restart_scope_groups) {
-            if (scope_g >= 0 && scope_g < groups_size) {
-                jint scope_key = g_ptr[scope_g * 5 + 0];
-                if (!reset_scope_keys.empty() && contains_int(reset_scope_keys, scope_key)) {
-                    if (!contains_int(reset_remember_scope_groups, scope_g)) {
-                        reset_remember_scope_groups.push_back(scope_g);
-                    }
-                    if (!contains_int(matched_scope_groups, scope_g)) {
-                        matched_scope_groups.push_back(scope_g);
-                    }
-                    if (!contains_int(all_app_scope_groups, scope_g)) {
-                        all_app_scope_groups.push_back(scope_g);
-                    }
-                }
-                if (!changed_scope_keys.empty() && contains_int(changed_scope_keys, scope_key)) {
-                    if (!contains_int(matched_scope_groups, scope_g)) {
-                        matched_scope_groups.push_back(scope_g);
-                    }
-                    if (!contains_int(all_app_scope_groups, scope_g)) {
-                        all_app_scope_groups.push_back(scope_g);
-                    }
-                }
+    jmethodID reset_group = mounted_reset_keys.empty()
+        ? nullptr
+        : env->GetMethodID(comp_cls, "invalidateGroupsWithKey", "(I)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    // SlotTable groups are in preorder. Only count outermost matches because Compose
+    // recreates their descendants along with them. Keep the old cached lambdas in those
+    // groups until Compose disposes the entire subtree.
+    std::vector<std::pair<jint, int>> resets;
+    std::vector<std::pair<jint, jint>> reset_slot_ranges;
+    std::vector<std::pair<jint, jint>> changed_slot_ranges;
+    jint reset_end = 0;
+    jint changed_end = 0;
+    if (g_ptr) {
+        for (jint group = 0; group < groups_size; group++) {
+            const jint* entry = g_ptr + group * 5;
+            jint key = entry[0];
+            jint size = entry[3];
+            if (size <= 0 || size > groups_size - group) continue;
+            jint end = group + size;
+            jint slot_end = end < groups_size ? g_ptr[end * 5 + 4] : slots_size;
+            bool changed = contains_int(changed_scope_keys, key) || contains_int(changed_scope_groups, group);
+            if (changed && group >= changed_end) {
+                result.matched = true;
+                changed_end = end;
+                changed_slot_ranges.emplace_back(entry[4], slot_end);
+            }
+            if (group < reset_end || !contains_int(mounted_reset_keys, key)) continue;
+            result.matched = true;
+            if (!reset_group) {
+                LOGI("Compose group %d could not be reset: invalidateGroupsWithKey is unavailable", key);
+                continue;
+            }
+            reset_end = end;
+            reset_slot_ranges.emplace_back(entry[4], slot_end);
+            auto reset = std::find_if(resets.begin(), resets.end(), [key](const auto& item) {
+                return item.first == key;
+            });
+            if (reset == resets.end()) {
+                resets.emplace_back(key, 1);
+            } else {
+                reset->second++;
             }
         }
+        env->ReleaseIntArrayElements(groups_arr, g_ptr, JNI_ABORT);
     }
 
-    bool comp_matched = !matched_scope_groups.empty() || !matched_lambda_slots.empty();
-    if (out_comp_matched) {
-        *out_comp_matched = comp_matched;
-    }
-
-    if (!comp_matched && !allow_fallback) {
-        if (g_ptr) env->ReleaseIntArrayElements(groups_arr, g_ptr, JNI_ABORT);
-        if (groups_arr) env->DeleteLocalRef(groups_arr);
-        if (slots) env->DeleteLocalRef(slots);
-        if (recompose_scope_cls) env->DeleteLocalRef(recompose_scope_cls);
-        if (anchor_cls) env->DeleteLocalRef(anchor_cls);
-        if (st_cls) env->DeleteLocalRef(st_cls);
-        env->DeleteLocalRef(slot_table);
-        return 0;
-    }
-
-    const std::vector<jsize>& slots_to_clear =
-        comp_matched ? matched_lambda_slots : all_app_lambda_slots;
-    if (slots) {
-        for (jsize slot_idx : slots_to_clear) {
-            env->SetObjectArrayElement(slots, slot_idx, empty_slot_obj);
+    auto reset_range = reset_slot_ranges.begin();
+    auto changed_range = changed_slot_ranges.begin();
+    if (slots && empty_slot_obj) {
+        for (const auto& cached : cached_lambda_slots) {
+            jsize slot = cached.first;
+            while (reset_range != reset_slot_ranges.end() && slot >= reset_range->second) ++reset_range;
+            if (reset_range != reset_slot_ranges.end() && slot >= reset_range->first) continue;
+            while (changed_range != changed_slot_ranges.end() && slot >= changed_range->second) ++changed_range;
+            bool within_changed_scope = changed_range != changed_slot_ranges.end() && slot >= changed_range->first;
+            if (!cached.second && !within_changed_scope) continue;
+            env->SetObjectArrayElement(slots, slot, empty_slot_obj);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
+            } else {
+                result.cleared_lambdas++;
+                result.matched = true;
             }
         }
     }
 
-    const std::vector<jint>& target_scope_groups =
-        !matched_scope_groups.empty()
-            ? matched_scope_groups
-            : (allow_fallback ? all_app_scope_groups : matched_scope_groups);
-
-    if (out_state_reset_count) {
-        *out_state_reset_count = static_cast<int>(reset_remember_scope_groups.size());
-    }
-
-    int extra_cleared_slots = 0;
-    if (!target_scope_groups.empty() && g_ptr) {
-        jclass state_cls = load_app_class(
-            env, class_loader, load_class_mid, "androidx.compose.runtime.State"
-        );
-        jclass remember_obs_cls = load_app_class(
-            env, class_loader, load_class_mid, "androidx.compose.runtime.RememberObserver"
-        );
-        jclass remember_holder_cls = load_app_class(
-            env, class_loader, load_class_mid, "androidx.compose.runtime.RememberObserverHolder"
-        );
-        jclass comp_local_map_cls = load_app_class(
-            env, class_loader, load_class_mid, "androidx.compose.runtime.CompositionLocalMap"
-        );
-        jsize len = slots ? env->GetArrayLength(slots) : 0;
-
-        if (slots) {
-            for (jint scope_g : target_scope_groups) {
-                if (scope_g < 0 || scope_g >= groups_size) continue;
-                bool reset_remember = contains_int(reset_remember_scope_groups, scope_g);
-                jint slot_start = g_ptr[scope_g * 5 + 4];
-                jint slot_end = (scope_g + 1 < groups_size) ? g_ptr[(scope_g + 1) * 5 + 4] : slots_size;
-                for (const auto& pair : scope_slot_indices) {
-                    if (pair.first == scope_g && pair.second + 1 > slot_start) {
-                        slot_start = pair.second + 1;
-                        break;
-                    }
-                }
-                if (slot_start < 0) slot_start = 0;
-                if (slot_end > len) slot_end = len;
-                for (jint s = slot_start; s < slot_end; s++) {
-                    jobject elem = env->GetObjectArrayElement(slots, s);
-                    if (env->ExceptionCheck()) {
-                        env->ExceptionClear();
-                        continue;
-                    }
-                    if (!elem) continue;
-                    bool preserve = is_preserved_scope_slot(
-                        env, elem, empty_slot_obj,
-                        reset_remember ? nullptr : state_cls,
-                        reset_remember ? nullptr : remember_obs_cls,
-                        reset_remember ? nullptr : remember_holder_cls,
-                        recompose_scope_cls,
-                        comp_local_map_cls
-                    );
-                    env->DeleteLocalRef(elem);
-                    if (!preserve) {
-                        env->SetObjectArrayElement(slots, s, empty_slot_obj);
-                        if (env->ExceptionCheck()) env->ExceptionClear();
-                        extra_cleared_slots++;
-                    }
-                }
-                if (reset_remember) {
-                    LOGI("Reset remember state slots for scope group %d", scope_g);
-                }
-            }
-        }
-
-        int bashed = 0;
-        for (jint g = 0; g < groups_size; g++) {
-            jint key = g_ptr[g * 5 + 0];
-            jint info = g_ptr[g * 5 + 1];
-            jint parent = g_ptr[g * 5 + 2];
-            jint g_size = g_ptr[g * 5 + 3];
-            bool is_node_group = (key == 125 || (info & 0x40000000) != 0);
-
-            // Never bash any restart scope group itself so Compose keeps its RecomposeScopeImpl
-            // valid when endRestartGroup() runs.
-            if (contains_int(reset_remember_scope_groups, g) || contains_int(all_restart_scope_groups, g)) {
-                continue;
-            }
-
-            // When a scope is explicitly reset (remember change, composable call structure change, or
-            // LazyListScope/LazyGridScope/LazyStaggeredGridScope builder change), ALWAYS bash its direct
-            // child groups (including LazyColumn/LazyRow/LazyGrid) so Compose disposes and recreates them.
-            bool parent_resets_remember = contains_int(reset_remember_scope_groups, parent) ||
-                                          contains_int(reset_scope_keys, key);
-            if (parent_resets_remember) {
-                g_ptr[g * 5 + 0] = -3;
-                bashed++;
-                if (slots) {
-                    jint g_slot_start = g_ptr[g * 5 + 4];
-                    jint g_slot_end = (g + 1 < groups_size) ? g_ptr[(g + 1) * 5 + 4] : slots_size;
-                    if (g_slot_start < 0) g_slot_start = 0;
-                    if (g_slot_end > len) g_slot_end = len;
-                    for (jint s = g_slot_start; s < g_slot_end; s++) {
-                        jobject elem = env->GetObjectArrayElement(slots, s);
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear();
-                            continue;
-                        }
-                        if (!elem) continue;
-                        bool preserve = is_preserved_scope_slot(
-                            env, elem, empty_slot_obj, nullptr, nullptr, nullptr,
-                            recompose_scope_cls, comp_local_map_cls
-                        );
-                        env->DeleteLocalRef(elem);
-                        if (!preserve) {
-                            env->SetObjectArrayElement(slots, s, empty_slot_obj);
-                            if (env->ExceptionCheck()) env->ExceptionClear();
-                            extra_cleared_slots++;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            bool skip_group = false;
-            for (jint app_scope_g : all_app_scope_groups) {
-                if (g == app_scope_g || (!is_node_group && app_scope_g > g && app_scope_g < g + g_size)) {
-                    skip_group = true;
-                    break;
-                }
-            }
-            if (skip_group) continue;
-
-            // Bash any direct UI child group (ReusableComposeNode key==125 or any group with LayoutNodes)
-            // while keeping top-level non-UI state hook groups (nodeCount == 0) and child restart scopes intact.
-            if (is_node_group || (info & 0x43FFFFFF) != 0) {
-                for (jint scope_g : target_scope_groups) {
-                    if (parent == scope_g) {
-                        g_ptr[g * 5 + 0] = -3;
-                        bashed++;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (state_cls) env->DeleteLocalRef(state_cls);
-        if (remember_obs_cls) env->DeleteLocalRef(remember_obs_cls);
-        if (remember_holder_cls) env->DeleteLocalRef(remember_holder_cls);
-        if (comp_local_map_cls) env->DeleteLocalRef(comp_local_map_cls);
-        if (bashed > 0) {
-            LOGI("Bashed %d UI child group(s) in SlotTable.groups", bashed);
+    for (const auto& reset : resets) {
+        env->CallVoidMethod(comp, reset_group, reset.first);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            LOGE("Compose could not invalidate group key %d", reset.first);
+        } else {
+            result.reset_groups += reset.second;
+            LOGI("Requested recreation of %d Compose group(s) with running key %d", reset.second, reset.first);
         }
     }
 
-    if (g_ptr) env->ReleaseIntArrayElements(groups_arr, g_ptr, 0);
     if (groups_arr) env->DeleteLocalRef(groups_arr);
     if (slots) env->DeleteLocalRef(slots);
     if (recompose_scope_cls) env->DeleteLocalRef(recompose_scope_cls);
     if (anchor_cls) env->DeleteLocalRef(anchor_cls);
-
     if (st_cls) env->DeleteLocalRef(st_cls);
     env->DeleteLocalRef(slot_table);
-    int base_cleared = static_cast<int>(slots_to_clear.size());
-    return base_cleared + extra_cleared_slots;
+    return result;
 }
 
 std::string extract_compose_recomposer_error(
@@ -1991,17 +1860,14 @@ bool trigger_compose_hot_reload(
                         }
                         if (comps_list && size_mid && get_mid) {
                             jint count = env->CallIntMethod(comps_list, size_mid);
-                            bool any_comp_matched = false;
+                            std::vector<jobject> matched_compositions;
 
-                            // Pass 1: Only clear and invalidate compositions that directly contain redefined scopes/lambdas.
+                            // Schedule group recreation before forcing recomposition of the edited scopes.
                             for (jint i = 0; i < count; i++) {
                                 jobject comp = env->CallObjectMethod(comps_list, get_mid, i);
                                 if (!comp) continue;
                                 jclass comp_cls = env->GetObjectClass(comp);
-                                bool comp_matched = false;
-                                int comp_state_resets = 0;
-
-                                int cleared_slots = clear_stale_lambda_slots(
+                                CompositionRefresh refresh = refresh_composition_slots(
                                     env,
                                     class_loader,
                                     load_class_mid,
@@ -2017,50 +1883,40 @@ bool trigger_compose_hot_reload(
                                     reset_scope_keys,
                                     reset_scope_classes,
                                     changed_scope_keys,
-                                    invalidate_all_scope_classes,
-                                    false,
-                                    &comp_matched,
-                                    &comp_state_resets
+                                    invalidate_all_scope_classes
                                 );
-                                if (cleared_slots > 0) {
-                                    LOGI("Cleared %d stale cached slot(s) in CompositionImpl", cleared_slots);
+                                if (refresh.cleared_lambdas > 0) {
+                                    LOGI("Cleared %d stale cached lambda slot(s) in CompositionImpl", refresh.cleared_lambdas);
                                 }
-                                if (comp_matched) {
-                                    any_comp_matched = true;
-                                    state_reset_count += comp_state_resets;
+                                state_reset_count += refresh.reset_groups;
+                                if (refresh.matched) {
+                                    matched_compositions.push_back(comp);
                                     if (out_matched_any_scope) *out_matched_any_scope = true;
-                                    bool single_triggered = false;
-                                    invalidate_single_composition(env, comp, comp_cls, &single_triggered);
-                                    if (single_triggered) {
-                                        triggered = true;
-                                        invalidated_for_recomposer++;
-                                    }
+                                } else {
+                                    env->DeleteLocalRef(comp);
+                                }
+                                env->DeleteLocalRef(comp_cls);
+                            }
+
+                            // Helper edits and error recovery may require a redraw without matching an active scope.
+                            bool has_targeted_scopes = !changed_scope_keys.empty() || !reset_scope_keys.empty();
+                            bool fallback_after_error = this_recomposer_had_error && retried_count == 0;
+                            if (matched_compositions.empty() && (!has_targeted_scopes || fallback_after_error)) {
+                                for (jint i = 0; i < count; i++) {
+                                    jobject comp = env->CallObjectMethod(comps_list, get_mid, i);
+                                    if (comp) matched_compositions.push_back(comp);
+                                }
+                            }
+                            for (jobject comp : matched_compositions) {
+                                jclass comp_cls = env->GetObjectClass(comp);
+                                bool single_triggered = false;
+                                invalidate_single_composition(env, comp, comp_cls, &single_triggered);
+                                if (single_triggered) {
+                                    triggered = true;
+                                    invalidated_for_recomposer++;
                                 }
                                 env->DeleteLocalRef(comp_cls);
                                 env->DeleteLocalRef(comp);
-                            }
-
-                            // Pass 2 (Fallback): When non-composable helpers/data classes were edited (no specific
-                            // composable scope keys targeted) OR when recovering from a prior Compose error where
-                            // no composition matched directly and nothing was retried, invalidate compositions in-place.
-                            bool targeted_specific_composables =
-                                !changed_scope_keys.empty() || !reset_scope_keys.empty();
-                            bool fallback_after_prior_error =
-                                this_recomposer_had_error && retried_count == 0;
-                            if (!any_comp_matched && (!targeted_specific_composables || fallback_after_prior_error)) {
-                                for (jint i = 0; i < count; i++) {
-                                    jobject comp = env->CallObjectMethod(comps_list, get_mid, i);
-                                    if (!comp) continue;
-                                    jclass comp_cls = env->GetObjectClass(comp);
-                                    bool single_triggered = false;
-                                    invalidate_single_composition(env, comp, comp_cls, &single_triggered);
-                                    if (single_triggered) {
-                                        triggered = true;
-                                        invalidated_for_recomposer++;
-                                    }
-                                    env->DeleteLocalRef(comp_cls);
-                                    env->DeleteLocalRef(comp);
-                                }
                             }
                         }
                         if (comps_list) env->DeleteLocalRef(comps_list);

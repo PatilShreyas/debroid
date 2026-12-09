@@ -153,6 +153,8 @@ Prefer the Android CLI for on-device verification. Use `android layout` to check
 
 Compose error recovery can rebuild affected composition roots. Those roots count toward `state_reset`, and their remembered UI state may reset.
 
+After a lazy-list edit that reports `state_reset>0`, verify the rows on-device and exercise an existing row button that changes screen state.
+
 ## 🚨 Common Pitfalls & Error Recovery
 - **Error: "Failed to communicate with daemon"**: The daemon isn't running. Run `debroid daemon &`.
 - **Error: "AbsentInformationException"**: The app is not debuggable or was obfuscated by ProGuard. Ensure `android:debuggable="true"` in the Manifest.

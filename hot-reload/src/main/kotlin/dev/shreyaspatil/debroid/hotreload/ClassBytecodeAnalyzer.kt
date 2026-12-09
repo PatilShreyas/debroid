@@ -1827,11 +1827,10 @@ internal object ClassBytecodeAnalyzer {
             val prevLazySigs = extractLazyLayoutBuilderSignatures(prev, prevMethod)
             val currLazySigs = extractLazyLayoutBuilderSignatures(curr, currMethod)
             if (prevRemSig != currRemSig || prevCallStruct != currCallStruct || prevLazySigs != currLazySigs) {
-                val currKey = extractMethodRestartGroupKey(curr, currMethod) ?: currLambdaKeys[currMethod.name]
                 val prevKey = extractMethodRestartGroupKey(prev, prevMethod) ?: prevLambdaKeys[prevMethod.name]
-                if (currKey != null) resetKeys.add(currKey)
-                if (prevKey != null) resetKeys.add(prevKey)
-                if (currKey == null && prevKey == null && !isSingletonsClass) {
+                if (prevKey != null) {
+                    resetKeys.add(prevKey)
+                } else if (!isSingletonsClass) {
                     resetAll = true
                 }
             }
