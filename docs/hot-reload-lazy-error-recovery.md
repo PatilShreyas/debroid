@@ -8,9 +8,10 @@ The terminal reported the throw and the fix as recovered and reloaded, and the i
 a button exposed the freeze.
 
 This page gives the evidence, what the agent does on that path, what to log to pin the cause down, and how to test
-it. It was measured on `5c08c31`.
+it. It was measured on `5c08c31`, and again on `586af48`, where the large app still reproduces it.
 
 - [Confirmed failure mode](#confirmed-failure-mode)
+- [Still failing on 586af48](#still-failing-on-586af48)
 - [The numbers](#the-numbers)
 - [What the agent does on this path](#what-the-agent-does-on-this-path)
 - [1. Log the recomposer's state after recovery](#1-log-the-recomposers-state-after-recovery)
@@ -34,6 +35,48 @@ The root redraws synchronously, but pending work stays queued and a row button c
 now resumes that continuation if Compose left it suspended and checks the affected recomposer before reporting a
 successful reload. Use the Android CLI to capture the fixed frame first, then exercise both row buttons and
 verify that a subsequent app-bar edit appears.
+
+## Still failing on 586af48
+
+The resumed continuation fixes the case above, but not the one in the large app. On `586af48`, same build and steps
+as [the numbers](#the-numbers), the freeze reproduced in two runs out of two. The new check passed every time:
+
+```
+Reset 1 failed Compose root(s), recomposed 1
+Compose recovery scheduled: state=PendingWork error=0 failed=0 pending=1 frame_advanced=0
+Compose recovery confirmed: state=Idle error=0 failed=0 pending=0 frame_advanced=1
+```
+
+So the recomposer is idle, has no error and no failed compositions, and has drawn a frame. Yet in the same state:
+
+| Check | Result |
+|---|---|
+| View tree (node count, bounds of the row button) | same as before the error; nothing stale or duplicated |
+| Scroll the list | scrolls, and rows coming into view are composed |
+| A counter inside the lazy item: `item { var n by remember { mutableStateOf(0) }; TextButton(onClick = { n++ }) { Text("count $n") } }` | ✅ tapping counts 0 → 2 |
+| A row button whose flag is held by the screen | ❌ no dialog |
+| A literal change in the top app bar | ❌ not shown |
+| Throw in the top app bar, fix it | ✅ dialog opens; the counter starts again at 0 and counts |
+
+Layout, subcomposition and the lazy item's own state all work. What stops is everything the screen's root
+composition reads: state written by a tap doesn't recompose it, and neither does a code change the agent invalidates
+in it. A recovery of the root itself (the app-bar error) brings it back.
+
+That points at the root composition no longer receiving invalidations, not at the recomposer's state. One way that
+happens: Compose stops tracking a composition when it records it as failed, and snapshot changes only reach the
+compositions it tracks. If the lazy-item path rebuilds the root without putting it back, the lazy item, which is
+still tracked, keeps working and the root doesn't. I haven't confirmed this inside Compose; it fits every row above.
+
+What to change:
+
+- After recovery, check that **every root that was rebuilt is still one of the recomposer's known compositions**, and
+  that the failed lazy item's subcomposition is either known again or disposed. `failed=0` doesn't cover this.
+- Add a behavioural probe to the confirmation: after recovery, write a snapshot state that the rebuilt root reads,
+  and check that the root recomposes on the next frame. Report `[RUNTIME_ERROR] stuck` or a warning if it doesn't,
+  instead of `[RELOADED]`.
+- If the root isn't tracked, re-register it through Compose's own path, for example by recomposing it the way the
+  app-bar recovery does, rather than editing the recomposer's lists by hand.
+- Put the counter test in the suite. It tells "root not reacting" apart from "nothing reacts" in one tap.
 
 ## The numbers
 
@@ -66,9 +109,9 @@ So after a lazy-item error:
   code outside the item, such as the app bar;
 - an error-and-recovery cycle somewhere else on the screen clears it.
 
-That pattern points at the recomposer still treating itself as failed. Compose logged the throw as
-`Error was captured in composition while live edit was enabled`. In that mode the recomposer keeps the failed
-composition and its error, and stops scheduling ordinary frames until hot reload clears them.
+Compose logged the throw as `Error was captured in composition while live edit was enabled`. This page first read
+that as the recomposer staying failed. The checks on `586af48` rule that out for this app; see
+[Still failing on 586af48](#still-failing-on-586af48).
 
 ## What the agent does on this path
 
@@ -158,6 +201,7 @@ Fresh install, one watcher, a `LazyColumn` screen with buttons that change the s
 | 2 | Make the item throw | `[RUNTIME_ERROR] recovered` |
 | 3 | Fix it | `[RELOADED]`, row shown |
 | 4 | Tap the same button, then a different one | both dialogs open |
+| 4a | Swap the item for a counter (`TextButton` incrementing its own `remember` state), tap it, then a dialog button | count goes up, dialog opens |
 | 5 | Change a literal in the top app bar | new text shown |
 | 6 | Repeat 2–5 | same results |
 | 7 | Remove the item, tap the button | row gone, dialog opens |
