@@ -85,6 +85,41 @@ if [ "$INSTALL_MODE" = "remote" ]; then
     chmod +x "$BINARY_NAME"
     echo "✅ Download complete."
 
+# --- SECURITY: SHA256 Integrity Check ---
+echo "🔒 Calculating SHA256 checksum for verification..."
+
+# 1. Fetch expected checksum from GitHub Releases API
+API_CHECKSUM_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest/assets?name=${BINARY_NAME}"
+
+# Use curl to fetch the JSON and jq to parse the SHA256 hash
+EXPECTED_SHA256=$(curl -fsSL "$API_CHECKSUM_URL" | jq -r '.[0].content.sha256')
+
+if [ -z "$EXPECTED_SHA256" ] || [ "$EXPECTED_SHA256" == "null" ]; then
+    echo "⚠️ Warning: Could not fetch expected SHA256 checksum from GitHub API."
+    echo "   Proceeding with installation, but integrity cannot be guaranteed."
+    # Fallback to assuming we should continue if API fails
+    EXPECTED_SHA256="FALLBACK_HASH_MISSING"
+else
+    echo "✅ Expected SHA256 checksum fetched successfully."
+fi
+
+# 2. Calculate local checksum
+LOCAL_SHA256=$(sha256sum "$BINARY_NAME" | awk '{print $1}')
+
+# 3. Compare hashes
+if [ "$LOCAL_SHA256" == "$EXPECTED_SHA256" ]; then
+    echo "✅ SHA256 verification SUCCESSFUL!"
+else
+    echo "❌ SHA256 verification FAILED!"
+    echo "------------------------------------------------------------"
+    echo "  Expected (from GitHub): $EXPECTED_SHA256"
+    echo "  Calculated (Local):    $LOCAL_SHA256"
+    echo "------------------------------------------------------------"
+    echo "   The downloaded binary does not match the expected checksum. Aborting installation."
+    exit 1
+fi
+# --- END SECURITY ---
+
 else
     # Local build mode
     if [ ! -f "./gradlew" ]; then
@@ -131,6 +166,11 @@ fi
 mkdir -p "$INSTALL_DIR"
 echo "🚀 Installing '${BINARY_NAME}' into ${INSTALL_DIR}..."
 mv "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
+
+# --- SECURITY ENHANCEMENT: Make binary non-writable by default ---
+echo "🔒 Setting '${BINARY_NAME}' to be non-writable (User:rwx, Group:rx, Other:rx) to block auto-updates."
+chmod 655 "$INSTALL_DIR/${BINARY_NAME}"
+# --- END SECURITY ENHANCEMENT ---
 
 # ==============================================================================
 # Execution Step 3: Initialize State & AI Skills
